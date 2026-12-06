@@ -54,9 +54,11 @@ const lanChat = (() => {
   }
   function select(name) {
     showEmoji(false);
+    lanComposer.leave();
     peer = name;
     byId('workspace').classList.toggle('in-chat', !!peer);
     renderChat();
+    lanComposer.refreshDraft();
   }
   function profile(p) {
     const ready = !!p && !p.lanRegistrationPending;
@@ -146,6 +148,7 @@ const lanChat = (() => {
         const icon = element('span', 'avatar'); avatar(icon, f.username); row.append(icon);
       }
       const bubble = element('div', 'bubble', m.tag === 'DECRYPT FAILED' ? '消息未能解密，请核对对方的设备邀请。' : m.text);
+      if (m.attachment) bubble.replaceChildren(lanComposer.card(m.attachment));
       const stamp = element('time', '', time.format(m.ts));
       stamp.title = m.dir === 'out' ? '已发送至 ' + m.to_device : '来自 ' + m.from_device;
       if (m.dir === 'out' && m.localMessageId) sentStamps.set(m.localMessageId, stamp);
@@ -157,11 +160,18 @@ const lanChat = (() => {
   function notify(text) {
     if (!text) return;
     if (byId('pair').open) { byId('pair-status').textContent = text; return; }
+    if (byId('files').open) { byId('files-status').textContent = text; return; }
     byId('status').textContent = text;
     clearTimeout(timer);
     timer = setTimeout(() => { byId('status').textContent = ''; }, 5000);
   }
+  let clockStart, clockTimer;
   function voiceState(call, active, available) {
+    if (active) { lanComposer.cancelRecording(); lanComposer.stopPlayback(); }
+    const name = call.peer && active ? call.peer.split(':')[0] : peer;
+    byId('call-peer').textContent = name;
+    if (name) avatar(byId('call-avatar'), name);
+    byId('call').classList.toggle('active-call', active);
     const labels = {inviting:'正在呼叫', ringing:'来电', connecting:'正在连接', 'in-call':'通话中'};
     const ended = {
       'microphone-denied':'麦克风权限未获允许。请检查系统给浏览器的麦克风权限，以及此网站的麦克风权限，然后重新呼叫。',
@@ -175,9 +185,24 @@ const lanChat = (() => {
     byId('voice-answer').disabled = !!call.awaitingMicrophone;
     let status = available ? '选择要呼叫的设备' : '当前浏览器无法使用麦克风通话';
     if (call.awaitingMicrophone) status = '正在启用麦克风，如弹出权限请求，请选择允许。';
-    else if (active) status = labels[call.state] + ' · ' + call.peer;
+    else if (active) status = labels[call.state];
     else if (call.state === 'ended') status = ended[call.reason] || '通话已结束';
     byId('voice-status').textContent = status;
+    byId('voice-call').hidden = active;
+    const started = call.state === 'in-call' ? call.connectedAt : null;
+    if (clockStart !== started) {
+      clearInterval(clockTimer); clockStart = started;
+      const clock = byId('call-time');
+      clock.hidden = !started;
+      if (started) {
+        const tick = () => {
+          const seconds = Math.max(0,Math.floor((Date.now()-started)/1000));
+          clock.textContent = Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0');
+        };
+        tick(); clockTimer = setInterval(tick,1000);
+      }
+    }
+    byId('voice-device').hidden = byId('call').querySelector('label').hidden = active;
     if (call.state === 'ringing' && !byId('call').open) dialog('call');
   }
   document.querySelectorAll('dialog .close').forEach(btn => btn.onclick = () => btn.closest('dialog').close());
@@ -207,6 +232,11 @@ const lanChat = (() => {
   });
   byId('chat-details').onclick = () => dialog('details');
   byId('open-call').onclick = () => dialog('call');
+  byId('tool-call').onclick = () => {
+    lanComposer.showTools(false); dialog('call');
+    if (routableDevices(currentFriend()).length === 1 && !byId('voice-call').disabled) byId('voice-call').click();
+  };
+  byId('open-files').onclick = () => { lanComposer.showFiles(); dialog('files'); };
   byId('remove-friend').onclick = async () => {
     const f = currentFriend();
     if (f && confirm('移除好友 ' + f.username + '？')) {
@@ -221,13 +251,17 @@ const lanChat = (() => {
     }
   });
   function updateComposer() {
-    const hasText = !!byId('message-text').value.trim();
+    const voiceMode = byId('voice-mode').getAttribute('aria-pressed') === 'true';
+    const hasText = !voiceMode && !!byId('message-text').value.trim();
     const button = byId('send-form').querySelector('[type=submit]');
     button.disabled = !hasText || !routableDevices(currentFriend()).length;
-    button.querySelector('use').setAttribute('href', hasText ? '#i-send' : '#i-mic');
-    button.title = hasText ? '发送' : '输入消息后发送';
+    button.hidden = !hasText;
+    byId('tools-button').hidden = hasText;
+    byId('hold-talk').disabled = !routableDevices(currentFriend()).length;
+    if (hasText) lanComposer.showTools(false);
   }
   function showEmoji(open) {
+    if (open) { lanComposer.showTools(false); lanComposer.setVoiceMode(false); }
     byId('emoji-panel').hidden = !open;
     byId('emoji-button').setAttribute('aria-expanded',String(open));
   }

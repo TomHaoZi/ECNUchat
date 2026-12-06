@@ -7,11 +7,13 @@ import re
 import time
 
 from v2.relay.relay import ApiError, SQLiteStore
+from v2.lan.attachments import Attachments
 
 
 class LanMailbox(SQLiteStore):
     def __init__(self, path):
         super().__init__(path)
+        self.attachments = Attachments(self)
         with self._lock, self.conn:
             self.conn.executescript("""
                 CREATE TABLE IF NOT EXISTS pair_invites (
@@ -21,6 +23,15 @@ class LanMailbox(SQLiteStore):
                 CREATE INDEX IF NOT EXISTS pair_owner ON pair_invites(owner, owner_ack);
                 CREATE INDEX IF NOT EXISTS pair_guest ON pair_invites(guest, guest_ack);
             """)
+
+    def enqueue(self, envelope):
+        if "attachment_id" not in envelope:
+            return super().enqueue(envelope)
+        if envelope.get("kind") != "file":
+            raise ApiError(400, "INVALID_FILE", "Expected a file envelope")
+        with self._lock, self.conn:
+            if self.attachments.grant(envelope["attachment_id"], envelope["sender"], envelope["recipient"]):
+                super().enqueue(envelope)
 
     def _card(self, identity, proof):
         record = self.get_device(*identity)

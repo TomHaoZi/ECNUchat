@@ -612,6 +612,7 @@ async function sendToDevice(username, device, text, kind, guard) {
     ciphertext: payload.ciphertext, protocol_version: 'v1', message_type: kind === 'call' ? 'call' : 'text',
     dh_pub: payload.dh_pub, n: payload.n, pn: payload.pn, nonce: payload.nonce,
     kind: payload.kind, x3dh: initial || null,
+    ...(lanProfile && kind === 'file' ? {attachment_id: JSON.parse(text).id} : {}),
     ...(payload.pq_ref ? { pq_ref: payload.pq_ref } : { pq_ct: payload.pq_ct || null })
   }, guard);
   assertLocalScope(scope);
@@ -622,17 +623,22 @@ async function sendToDevice(username, device, text, kind, guard) {
   }
   return session.mode === 'hybrid' ? HYBRID_TAG : REAL_TAG;
 }
-async function sendViaRelay(f, text) {
+async function sendViaRelay(f, text, attachment) {
   // UI-only ID groups the per-device delivery records for one send.
-  const localMessageId = lanView ? crypto.randomUUID() : null;
+  const localMessageId = attachment?.id || (lanView ? crypto.randomUUID() : null);
   const delivered = (device, tag) => {
-    state.messages.push({ peer: f.username, dir: 'out', text: text, ts: Date.now(),
+    if (attachment && state.messages.some(m => m.dir === 'out' && m.localMessageId === localMessageId && m.to_device === device)) {
+      persist(); return;
+    }
+    state.messages.push({ peer: f.username, dir: 'out', text, ts: Date.now(), ...(attachment ? {attachment} : {}),
       from_device: state.profile.device, to_device: device, tag: tag,
       ...(localMessageId ? {localMessageId} : {}) });
-    save(); renderChat();
+    if (attachment) persist(); else save();
+    renderChat();
   };
   if (directoryCacheEnabled()) {
-    return withRatchet(() => sendWithDirectory(f, text, 'chat', null, delivered));
+    return withRatchet(() => sendWithDirectory(f, attachment ? JSON.stringify(attachment) : text,
+      attachment ? 'file' : 'chat', null, delivered));
   }
   const devices = await refreshFriendDevices(f);
   if (!devices.length) throw new Error('Friend has no registered devices on this relay; ask them to register first.');
@@ -800,7 +806,9 @@ async function fetchInboxOnce(recheckPairing = true) {
           }
           continue;
         }
-        state.messages.push({ peer: peer, dir: 'in', text: message.text, ts: Date.now(),
+        const attachment = lanView && env.kind === 'file' ? lanMedia.parse(message.text, env.attachment_id) : null;
+        state.messages.push({ peer: peer, dir: 'in', text: attachment ? lanMedia.label(attachment) : message.text,
+          ...(attachment ? {attachment} : {}), ts: Date.now(),
           from_device: device, to_device: state.profile.device, tag: message.tag });
       } catch (e) {
         state.messages.push({ peer: peer, dir: 'in', text: '[could not decrypt relay envelope from ' + env.sender + ': ' + e.message + ']',

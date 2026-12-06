@@ -18,6 +18,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from v2.lan.auth import BrowserAuth
+from v2.lan.attachments import CHUNK
 from v2.lan.pairing import LanMailbox
 from v2.lan.tls import certificates
 from v2.relay.relay import ApiError, DIRECTORY_HEADER, Relay, USERNAME_RE
@@ -96,7 +97,7 @@ class LanHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; connect-src 'self'; "
-                         "style-src 'self' 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'")
+                         "style-src 'self' 'unsafe-inline'; media-src 'self' blob:; form-action 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -136,7 +137,7 @@ class LanHandler(BaseHTTPRequestHandler):
                 self.reply(401, {"error": "DEVICE_REVOKED"}, cookie=auth.cookie(""))
                 return
             status, result = self.api(path, identity)
-            self.reply(status, result)
+            self.reply(status, result, "application/octet-stream" if isinstance(result, bytes) else "application/json")
         except ApiError as e:
             self.reply(e.status, {"error": e.code, "message": e.message})
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -207,7 +208,7 @@ class LanHandler(BaseHTTPRequestHandler):
         file = (PWA / name).resolve()
         if not file.is_relative_to(PWA):
             raise ApiError(404, "NOT_FOUND", "Unknown asset")
-        if file.relative_to(PWA).as_posix() in {"index.html", "chat.css", "chat.js", "login.js", "pairing.js"}:
+        if file.relative_to(PWA).as_posix() in {"index.html", "chat.css", "chat.js", "login.js", "pairing.js", "media.js", "composer.js"}:
             file = LAN_WEB / file.name
         if file.suffix not in {".js", ".css", ".png", ".json"} and file != LAN_WEB / "index.html":
             raise ApiError(404, "NOT_FOUND", "Unknown asset")
@@ -225,6 +226,24 @@ class LanHandler(BaseHTTPRequestHandler):
         address = user + ":" + device
         relay = self.server.relay
         query = parse_qs(path.query)
+        if path.path == "/v1/files" and self.command == "POST":
+            data = self.json_body(256)
+            return 200, relay.store.attachments.begin(data.get("id"), address, data.get("size"))
+        chunk = re.fullmatch(r"/v1/files/([0-9a-f]{32})/([0-9]{1,3})", path.path)
+        if chunk:
+            blob, index = chunk[1], int(chunk[2])
+            if self.command == "GET":
+                return 200, relay.store.attachments.read(blob, address, index)
+            if self.headers.get_content_type() != "application/octet-stream":
+                raise ApiError(415, "INVALID_MEDIA_TYPE", "Expected ciphertext")
+            length = self.headers.get("Content-Length", "")
+            if not re.fullmatch(r"[0-9]{1,7}", length) or not 28 <= int(length) <= CHUNK+28:
+                raise ApiError(413, "INVALID_SIZE", "Invalid chunk size")
+            data = self.rfile.read(int(length))
+            if len(data) != int(length):
+                raise ApiError(400, "INVALID_CHUNK", "Incomplete request")
+            relay.store.attachments.put(blob, address, index, data)
+            return 200, {"ok": True}
         if self.command == "GET":
             target = query.get("username", [""])[0]
             if path.path == "/v1/devices":
