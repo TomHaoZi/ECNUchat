@@ -641,7 +641,7 @@ class Relay:
                 "queued": not delivered_online}
 
     def fetch_inbox(self, username: str, device: str,
-                    wait_seconds: float = 0.0, directory_user: str | None = None) -> dict:
+                    wait_seconds: float = 0.0, directory_user: str | None = None, *, read_mail=None) -> dict:
         if not USERNAME_RE.match(username) or not DEVICE_RE.match(device):
             raise ApiError(400, "INVALID_ADDRESS",
                            "recipient must be 'username:device'")
@@ -653,7 +653,8 @@ class Relay:
         deadline = time.monotonic() + wait_seconds
         with self.cond:
             self._require_recipient(username, device)
-            envelopes = self.store.pop_all(username, device)
+            read_mail = read_mail or self.store.pop_all
+            envelopes = read_mail(username, device)
             if not envelopes and wait_seconds > 0:
                 self.waiters[key] = self.waiters.get(key, 0) + 1
                 try:
@@ -665,7 +666,7 @@ class Relay:
                         # A new send may have been for someone else;
                         # re-check, and re-check revocation on wake.
                         self._require_recipient(username, device)
-                        envelopes = self.store.pop_all(username, device)
+                        envelopes = read_mail(username, device)
                 finally:
                     self.waiters[key] -= 1
                     if self.waiters[key] <= 0:
@@ -674,7 +675,6 @@ class Relay:
                       "delivered_count": len(envelopes)}
             if directory_user is not None:
                 result["directory_version"] = self._directory_version_locked(directory_user)
-        # Delivery deletes: pop_all already removed them from the store.
         log.info("deliver recipient=%s:%s count=%d",
                  username, device, len(envelopes))
         return result

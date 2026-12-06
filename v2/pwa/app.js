@@ -60,6 +60,7 @@ var REAL_TAG = 'E2EE classical (X3DH + ratchet)';
 var HYBRID_TAG = 'E2EE hybrid (PQXDH + hybrid ratchet; ML-KEM-768)';
 
 var state = load();
+if (lanView) lanDelivery.remember(localStorage.getItem(STORE_KEY));
 if (lanProfile) { state.relayUrl = location.origin; state.mode = 'relay'; }
 const savedRelayUrl = state.relayUrl;
 function configuredRelayUrl(value) {
@@ -76,7 +77,7 @@ var inboxWork = null;
 // A send and a poll may touch the same serialized session. Each operation
 // must read the state committed by its predecessor before deriving a key.
 function withRatchet(operation) {
-  var result = ratchetWork.then(operation);
+  var result = ratchetWork.then(() => lanView ? lanDelivery.write(operation) : operation());
   ratchetWork = result.catch(function () {});
   return result;
 }
@@ -103,7 +104,15 @@ function load() {
   } catch (e) { /* corrupt store: start fresh, loudly */ }
   return { profile: null, friends: [], messages: [], seen: [], sessions: {}, relayUrl: 'http://127.0.0.1:8765', mode: 'relay' };
 }
-function persist() { localStorage.setItem(STORE_KEY, JSON.stringify(state)); }
+function persist() {
+  const raw = JSON.stringify(state);
+  try { localStorage.setItem(STORE_KEY,raw); }
+  catch (cause) {
+    if (lanView) throw Object.assign(new Error('本机存储写入失败：' + cause.message,{cause}), {storageFailure:true});
+    throw cause;
+  }
+  if (lanView) lanDelivery.remember(raw);
+}
 function save() { try { persist(); } catch (e) { setStatus('Store write failed: ' + e.message, '本机保存失败：' + e.message); } }
 function $(id) { return document.getElementById(id); }
 function setStatus(t, translated) {
@@ -155,27 +164,33 @@ if (state.profile) {
     }
   }
 }
-function loadSession(peerAddress) {
-  var j = state.sessions[sessionKey(peerAddress)];
+function loadSession(peerAddress, key = sessionKey(peerAddress)) {
+  var j = state.sessions[key];
   if (!j) return null;
+  let session;
   if (j.mode === 'hybrid') {
     var PQ = pqModule();
     if (!PQ) throw new Error('Stored session for ' + peerAddress + ' is hybrid, but crypto-pq.js is not loaded; cannot decrypt.');
     var seed = myPqSeed();
     if (!seed) throw new Error('Stored session for ' + peerAddress + ' is hybrid, but this profile has no PQ identity; cannot decrypt.');
-    return PQ.hybridSessionFromJSON(j, myIdentity(), seed);
+    session = PQ.hybridSessionFromJSON(j, myIdentity(), seed);
+  } else {
+    session = ECNUcrypto.sessionFromJSON(j, myIdentity());
   }
-  return ECNUcrypto.sessionFromJSON(j, myIdentity());
+  if (j.firstReplyAt) session.firstReplyAt = j.firstReplyAt;
+  if (j.lanFirstContact) session.lanFirstContact = true;
+  return session;
 }
-function storeSession(peerAddress, session, { supportsPqRefs, initial, updatedKeys } = {}) {
+function storeSession(peerAddress, session, { supportsPqRefs, initial, updatedKeys, key = sessionKey(peerAddress) } = {}) {
   // Commit the ratchet, reference state, bootstrap and spent prekeys in a
   // single localStorage write, before transmitting data or a cache receipt.
-  const key = sessionKey(peerAddress);
   const previous = state.sessions[key];
   const profile = state.profile;
   const record = (session.mode === 'hybrid')
     ? pqModule().hybridSessionToJSON(session)
     : ECNUcrypto.sessionToJSON(session);
+  if (session._initialSent && session.firstReplyAt) record.firstReplyAt = session.firstReplyAt;
+  if (session.lanFirstContact) record.lanFirstContact = true;
   if (session.peerFingerprint || previous?.peerFingerprint) {
     record.peerFingerprint = session.peerFingerprint || previous.peerFingerprint;
     const samePeer = previous?.peerFingerprint === record.peerFingerprint;
@@ -289,8 +304,10 @@ async function removeFriend(f) {
   if (call && call.peer?.split(':')[0] === f.username && call.state !== 'ended') {
     try { await voice.hangup(); } catch (e) { setStatus('Call ended locally: ' + e.message, '通话已在本机结束'); }
   }
-  state.friends = state.friends.filter(friend => friend !== f);
-  save(); renderFriends(); renderChat();
+  await withRatchet(() => {
+    state.friends = state.friends.filter(friend => friend !== f);
+    save(); renderFriends(); renderChat();
+  });
 }
 function currentFriend() {
   const name = lanView ? lanView.peer : $('chat-friend').value;
@@ -394,10 +411,15 @@ window.addEventListener('pagehide', () => { if (voice) voice.hangup().catch(() =
 function relayBase() { return (configuredRelayUrl(state.relayUrl) || '').replace(/\/+$/, ''); }
 async function relayJson(path, opts, base = relayBase()) {
   if (lanView) opts = {...opts, headers: {...opts?.headers, 'X-ECNU-Device': lanProfile.device}};
-  var res = await fetch(base + path, opts);
-  if (lanView && res.status === 401) { location.replace('/'); throw new Error('请重新登录。'); }
+  let res;
+  try { res = await fetch(base + path, opts); }
+  catch (cause) { throw Object.assign(new Error(cause.message, {cause}), {transportFailure:true}); }
+  if (lanView && res.status === 401) { location.replace('/'); throw Object.assign(new Error('请重新登录。'), {status:401}); }
   var data = null;
-  try { data = await res.json(); } catch (e) { /* error body may be empty */ }
+  try { data = await res.json(); }
+  catch (cause) {
+    if (res.ok) throw Object.assign(new Error('Incomplete relay response', {cause}), {transportFailure:true});
+  }
   if (!res.ok) throw Object.assign(new Error('relay HTTP ' + res.status + (data?.error ? ' ' + data.error : '')),
     {status: res.status, code: data?.error});
   return data;
@@ -548,6 +570,13 @@ async function sendToDevice(username, device, text, kind, guard) {
   var me = myIdentity();
   var peerAddress = username + ':' + device;
   if (guard) assertDirectoryScope(guard.friend, guard.directory);
+  const retry = guard?.draft?.wire[device];
+  if (retry && (!retry.body.pq_ref || guard.entry.pq_refs) &&
+      await sessionMatchesPin(retry.binding, guard.entry, username, device, guard.directory.version)) {
+    await postEnvelope(retry.body,guard);
+    assertLocalScope(scope);
+    return retry.tag;
+  }
   const saved = state.sessions[sessionKey(peerAddress)];
   let previous = saved;
   if (!(await sessionMatchesPin(previous, guard?.entry, username, device, guard?.directory.version))) previous = null;
@@ -589,6 +618,7 @@ async function sendToDevice(username, device, text, kind, guard) {
     }
     session.peerFingerprint = fingerprint;
     session.peerDhPublic = b64(bundle.ik_dh_pub);
+    if (lanView && !saved) session.lanFirstContact = true;
   }
   const trial = session.mode === 'hybrid' && referenceExperimentEnabled();
   if (trial && supportsPqRefs === undefined) {
@@ -607,25 +637,34 @@ async function sendToDevice(username, device, text, kind, guard) {
     session.peerDirectoryVersion = guard.directory.version;
   }
   storeSession(peerAddress, session, { supportsPqRefs, initial });
-  await postEnvelope({
+  const body = {
     sender: meAddress(), recipient: peerAddress,
     ciphertext: payload.ciphertext, protocol_version: 'v1', message_type: kind === 'call' ? 'call' : 'text',
     dh_pub: payload.dh_pub, n: payload.n, pn: payload.pn, nonce: payload.nonce,
     kind: payload.kind, x3dh: initial || null,
     ...(lanProfile && kind === 'file' ? {attachment_id: JSON.parse(text).id} : {}),
     ...(payload.pq_ref ? { pq_ref: payload.pq_ref } : { pq_ct: payload.pq_ct || null })
-  }, guard);
+  };
+  const tag = session.mode === 'hybrid' ? HYBRID_TAG : REAL_TAG;
+  if (guard?.draft) {
+    // A directory update on a different device must not turn an unconfirmed
+    // delivery into a new message. Revalidate the public keys used originally.
+    const {mode, peerFingerprint, peerDhPublic, peerDirectoryVersion, remotePqPub} = state.sessions[sessionKey(peerAddress)];
+    guard.draft.wire[device] = {body, tag, binding:{mode, peerFingerprint, peerDhPublic, peerDirectoryVersion, remotePqPub}};
+    persist();
+  }
+  await postEnvelope(body,guard);
   assertLocalScope(scope);
   // A transport success is sufficient only for the legacy bootstrap policy.
   // In the trial, continue carrying the initial until the receiver proves receipt.
   if (initial && !offer) {
     storeSession(peerAddress, session, { supportsPqRefs });
   }
-  return session.mode === 'hybrid' ? HYBRID_TAG : REAL_TAG;
+  return tag;
 }
 async function sendViaRelay(f, text, attachment) {
   // UI-only ID groups the per-device delivery records for one send.
-  const localMessageId = attachment?.id || (lanView ? crypto.randomUUID() : null);
+  let localMessageId = attachment?.id || null;
   const delivered = (device, tag) => {
     if (attachment && state.messages.some(m => m.dir === 'out' && m.localMessageId === localMessageId && m.to_device === device)) {
       persist(); return;
@@ -633,12 +672,18 @@ async function sendViaRelay(f, text, attachment) {
     state.messages.push({ peer: f.username, dir: 'out', text, ts: Date.now(), ...(attachment ? {attachment} : {}),
       from_device: state.profile.device, to_device: device, tag: tag,
       ...(localMessageId ? {localMessageId} : {}) });
-    if (attachment) persist(); else save();
+    if (lanView) persist(); else save();
     renderChat();
   };
   if (directoryCacheEnabled()) {
-    return withRatchet(() => sendWithDirectory(f, attachment ? JSON.stringify(attachment) : text,
-      attachment ? 'file' : 'chat', null, delivered));
+    return withRatchet(async () => {
+      const draft = lanView && !attachment ? lanDelivery.textDraft(f.username,text) : null;
+      if (draft) localMessageId = draft.id;
+      const devices = await sendWithDirectory(f, attachment ? JSON.stringify(attachment) : text,
+        attachment ? 'file' : 'chat', null, delivered, draft);
+      if (draft) { state.pendingTexts = state.pendingTexts.filter(d => d !== draft); persist(); }
+      return devices;
+    });
   }
   const devices = await refreshFriendDevices(f);
   if (!devices.length) throw new Error('Friend has no registered devices on this relay; ask them to register first.');
@@ -669,7 +714,7 @@ async function receivePqReceipt(env) {
     storeSession(peer, session, { supportsPqRefs: true });
   }
 }
-async function decryptRelayEnvelope(env) {
+async function decryptRelayEnvelope(env, stageMessage) {
   const scope = directoryScope();
   if (env.recipient !== meAddress()) throw new Error('Wrong recipient device');
   const senderAddress = env.sender;
@@ -683,13 +728,29 @@ async function decryptRelayEnvelope(env) {
     pinned = directory.entries.find(entry => entry.device === senderDevice && trustedEntry(friend, entry));
     if (!pinned) throw new Error('Unverified sender device. Check its invite.');
   }
-  const record = state.sessions[sessionKey(senderAddress)];
-  var session = await sessionMatchesPin(record, pinned, senderUser, senderDevice, directory?.version) ? loadSession(senderAddress) : null;
+  let key = sessionKey(senderAddress);
+  const alternate = key + '/crossed';
+  const incoming = state.sessions[alternate];
+  if (lanView && incoming && incoming.dhr_pub === payload.dh_pub) key = alternate;
+  const record = state.sessions[key];
+  var session = await sessionMatchesPin(record, pinned, senderUser, senderDevice, directory?.version) ? loadSession(senderAddress,key) : null;
   // A verified peer upgrading an unbound classical record may need a
   // fresh handshake. An unused local one-time prekey distinguishes it
   // from a replay. Commit the replacement only after authenticated decrypt.
-  if (session && pinned && payload.x3dh?.opk_pub &&
-      ECNUcrypto.findOpk(myIdentity(), unb64(payload.x3dh.opk_pub))) session = null;
+  const queuedBeforeReply = record?.firstReplyAt && Date.parse(env.timestamp) <= record.firstReplyAt;
+  const crossing = record?.initialSent && (!record.seen?.length || queuedBeforeReply);
+  // A newly initiated first contact can cross even with depleted one-time
+  // prekey pools. Only the first competing bootstrap is eligible, and the
+  // candidate must then pass the ordinary signature, pin, mode and AEAD checks.
+  const firstWithoutOpk = lanView && crossing && record.lanFirstContact && !incoming && !payload.x3dh?.opk_pub;
+  if (session && pinned && payload.x3dh && (firstWithoutOpk || (payload.x3dh.opk_pub &&
+      ECNUcrypto.findOpk(myIdentity(), unb64(payload.x3dh.opk_pub))))) {
+    // Both devices can initiate before polling. Keep the lexicographically
+    // smaller initiator's outbound session on both ends. Its peer's early
+    // messages still decrypt on the other, receive-only chain after reload.
+    if (lanView && crossing && meAddress() < senderAddress) key = alternate;
+    session = null;
+  }
   let supportsPqRefs = record?.supportsPqRefs;
   if (!session) {
     if (!payload.x3dh) throw new Error('No session for ' + senderAddress + ' and no initial (x3dh) message; cannot decrypt.');
@@ -721,6 +782,7 @@ async function decryptRelayEnvelope(env) {
   const context = (trial || payload.pq_ref != null) ? receiptContext(senderAddress) : undefined;
   var text = await decryptFor(session, payload, context);
   assertLocalScope(scope);
+  if (lanView && session._initialSent && !record?.firstReplyAt) session.firstReplyAt = Date.parse(env.timestamp);
   if (pinned) {
     session.peerFingerprint = pinned.fingerprint;
     session.peerDirectoryVersion = directory.version;
@@ -752,7 +814,10 @@ async function decryptRelayEnvelope(env) {
       }
     }
   }
-  storeSession(senderAddress, session, { supportsPqRefs, updatedKeys });
+  const tag = session.mode === 'hybrid' ? HYBRID_TAG : REAL_TAG;
+  const undo = stageMessage?.(text,tag);
+  try { storeSession(senderAddress, session, { supportsPqRefs, updatedKeys, key }); }
+  catch (e) { undo?.(); throw e; }
   if (receipt) {
     // Losing this control frame only delays compression. A subsequent full
     // frame elicits another receipt; do not report authenticated text as lost.
@@ -762,12 +827,12 @@ async function decryptRelayEnvelope(env) {
   if (updatedKeys) {
     try { await registerDeviceWithRelay(); } catch (e) { setStatus('OPK refilled locally, but relay re-registration failed: ' + e.message); }
   }
-  return { text: text, tag: session.mode === 'hybrid' ? HYBRID_TAG : REAL_TAG };
+  return { text, tag };
 }
 function fetchInbox() {
   if (!state.profile) { alert('Register first.'); return; }
   if (state.mode !== 'relay') { setStatus('Inbox fetch is a relay-mode action; you are in local demo mode. Use Simulate reply / peer tab instead.'); return; }
-  if (!inboxWork) inboxWork = fetchInboxOnce().finally(() => { inboxWork = null; });
+  if (!inboxWork) inboxWork = (lanView ? lanDelivery.poll(fetchInboxOnce) : fetchInboxOnce()).finally(() => { inboxWork = null; });
   return inboxWork;
 }
 async function fetchInboxOnce(recheckPairing = true) {
@@ -775,11 +840,11 @@ async function fetchInboxOnce(recheckPairing = true) {
     const friend = directoryCacheEnabled() && currentFriend();
     const scope = directoryScope();
     const query = friend ? '&directory_user=' + encodeURIComponent(friend.username) : '';
-    const data = await relayJson('/v1/inbox?recipient=' + encodeURIComponent(meAddress()) + query);
+    const data = await relayJson('/v1/inbox?recipient=' + encodeURIComponent(meAddress()) + query + (lanView ? '&delivery=ack' : ''));
     if (!state.profile || directoryScope() !== scope) return;
     if (friend && data.directory_version !== cachedDirectory(friend)?.version) {
-      // An inbox fetch already popped its contents. Handle directory errors
-      // separately so unrelated, successfully fetched messages can still open.
+      // Legacy inboxes delete on fetch. Handle directory errors separately
+      // so unrelated, successfully fetched messages can still open.
       try { await withRatchet(() => readFriendDirectory(friend)); }
       catch (e) {
         if (cachedDirectory(friend)?.version !== data.directory_version) {
@@ -791,6 +856,11 @@ async function fetchInboxOnce(recheckPairing = true) {
     }
     const list = data.envelopes || [];
     for (const env of list) {
+      if (lanView && data.delivery === 'ack') {
+        try { await lanDelivery.consume(env); }
+        catch (e) { setStatus('', '收取尚未完成，将自动重试：' + e.message); break; }
+        continue;
+      }
       if (env.message_type === 'pq_ack_v1') {
         try { await withRatchet(() => receivePqReceipt(env)); }
         catch (e) { setStatus('PQ receipt ignored: ' + e.message, '已忽略无效的封装回执'); }
@@ -815,7 +885,8 @@ async function fetchInboxOnce(recheckPairing = true) {
           ts: Date.now(), from_device: device, to_device: state.profile.device, tag: 'DECRYPT FAILED' });
       }
     }
-    save(); renderChat();
+    if (lanView && data.delivery === 'ack') { renderChat(); await lanDelivery.acknowledge(); }
+    else { save(); renderChat(); }
     if (lanView && data.pairings?.length && await lanPairing.sync(data.pairings) && recheckPairing) {
       return fetchInboxOnce(false);
     }
@@ -823,15 +894,12 @@ async function fetchInboxOnce(recheckPairing = true) {
   } catch (e) { setStatus('Relay unreachable or inbox failed (' + e.message + ')', '收取失败，请检查与局域网主机的连接。'); }
 }
 
-let registering = false;
-$('register-form').addEventListener('submit', async function (ev) {
-  ev.preventDefault();
-  if (registering) return;
+async function registerIdentity() {
   if (lanView && !state.profile) { setStatus('', '本机缺少设备密钥，请返回登录。'); return; }
+  if (lanView && !state.profile.lanRegistrationPending) return;
   var username = $('username').value.trim();
   if (!USER_RE.test(username)) { alert('Username must be 3–20 chars: letters, digits, underscore only (same rule as v1).'); return; }
   try {
-    registering = true;
     state.relayUrl = configuredRelayUrl($('relay-url').value.trim() || state.relayUrl);
     state.mode = lanProfile ? 'relay' : $('mode').value;
     var device = lanProfile?.device || ((state.profile && state.profile.username === username) ? state.profile.device : randomDeviceId());
@@ -857,6 +925,13 @@ $('register-form').addEventListener('submit', async function (ev) {
       } catch (e) { setStatus('Local identity ready, but relay registration failed: ' + e.message, '启用失败，请检查连接后重试。' + e.message); }
     }
   } catch (e) { $('relay-url').value = state.relayUrl; alert((lanView ? '启用设备失败：' : 'Registration failed: ') + e.message); }
+}
+let registering = false;
+$('register-form').addEventListener('submit', async function (ev) {
+  ev.preventDefault();
+  if (registering) return;
+  registering = true;
+  try { await withRatchet(registerIdentity); }
   finally { registering = false; }
 });
 $('mode').addEventListener('change', function () { state.mode = $('mode').value; save(); renderAll(); setStatus('Mode: ' + state.mode); });
@@ -898,12 +973,16 @@ $('add-friend-form').addEventListener('submit', async function (ev) {
 });
 
 $('chat-friend')?.addEventListener('change', renderChat);
+const submittingDrafts = new Set();
 $('send-form').addEventListener('submit', async function (ev) {
   ev.preventDefault();
   var f = currentFriend(); var text = $('message-text').value;
   if (!state.profile) { alert('Register an identity first.'); return; }
   if (!f) { alert('Pick a friend first.'); return; }
   if (!text.trim()) return;
+  const draft = JSON.stringify([f.username,text]);
+  if (lanView && submittingDrafts.has(draft)) return;
+  if (lanView) submittingDrafts.add(draft);
   try {
     if (state.mode === 'relay') {
       const sent = await sendViaRelay(f, text);
@@ -923,7 +1002,8 @@ $('send-form').addEventListener('submit', async function (ev) {
     }
     if (!lanView || (f === currentFriend() && $('message-text').value === text)) $('message-text').value = '';
     if (lanView) lanView.updateComposer();
-  } catch (e) { alert((lanView ? '发送失败：' : 'Send failed: ') + e.message); }
+  } catch (e) { alert((lanView ? '发送未确认，可用同一段文字重试：' : 'Send failed: ') + e.message); }
+  finally { if (lanView) submittingDrafts.delete(draft); }
 });
 $('simulate-reply')?.addEventListener('click', async function () {
   var f = currentFriend();
@@ -957,6 +1037,7 @@ setInterval(function () { if (state.mode === 'relay' && state.profile && !state.
 // PWA: register the app-shell-only service worker when served over http(s); file:// fails silently and is fine.
 if (!lanProfile && !window.ECNUDesktop && 'serviceWorker' in navigator) { navigator.serviceWorker.register('./sw.js').catch(function () {}); }
 if (state.profile) $('username').value = state.profile.username;
+if (lanView) lanDelivery.connectCalls();
 renderAll();
 setStatus(state.profile
   ? 'Ready in ' + state.mode + ' mode as ' + state.profile.username + ':' + state.profile.device + '.' + (crypto.subtle ? '' : ' WARNING: SubtleCrypto unavailable here.')

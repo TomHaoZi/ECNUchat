@@ -54,6 +54,9 @@ def test_authenticated_mailboxes(lan):
 
     status, page = get("/", {})
     assert status == 200 and "登录".encode() in page and b"ecnu-lan-device" not in page
+    assert b'href="/help"' in page
+    status, guide = get("/help", {})
+    assert status == 200 and "网页版使用说明".encode() in guide
     credentials = {"username": "alice", "password": password}
     assert post("/auth/login", credentials, {"Origin": "https://elsewhere.invalid"})[0] == 403
     assert post("/auth/register", credentials)[0] == 409
@@ -78,6 +81,7 @@ def test_authenticated_mailboxes(lan):
     auth = {"Cookie": cookie.split(";")[0], "X-ECNU-Device": device}
     status, page = get("/", auth)
     assert status == 200 and device.encode() in page
+    assert b'href="/help"' in page and get("/help", auth) == (200,guide)
     assert json.loads(get("/manifest.json", auth)[1])["name"]
     assert get("/v1/directory?username=alice", dict(auth, **{"X-ECNU-Device": "different-device"}))[0] == 401
     assert get("/v1/directory?username=alice", {})[0] == 401

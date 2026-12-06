@@ -111,6 +111,9 @@ class LanHandler(BaseHTTPRequestHandler):
                     or (path.path.startswith("/v1/") and self.headers.get("Sec-Fetch-Site") == "cross-site")):
                 raise ApiError(403, "BAD_ORIGIN", "Use the host's chat page")
             auth = self.server.auth
+            if self.command == "GET" and path.path == "/help":
+                self.reply(200, (LAN_WEB / "help.html").read_bytes(), "text/html; charset=utf-8")
+                return
             token = auth.token(self.headers.get("Cookie", ""))
             if path.path.startswith("/auth/") and self.command == "POST":
                 if self.headers.get("Origin") != auth.origin:
@@ -208,7 +211,7 @@ class LanHandler(BaseHTTPRequestHandler):
         file = (PWA / name).resolve()
         if not file.is_relative_to(PWA):
             raise ApiError(404, "NOT_FOUND", "Unknown asset")
-        if file.relative_to(PWA).as_posix() in {"index.html", "chat.css", "chat.js", "login.js", "pairing.js", "media.js", "composer.js"}:
+        if file.relative_to(PWA).as_posix() in {"index.html", "chat.css", "chat.js", "login.js", "pairing.js", "media.js", "composer.js", "delivery.js"}:
             file = LAN_WEB / file.name
         if file.suffix not in {".js", ".css", ".png", ".json"} and file != LAN_WEB / "index.html":
             raise ApiError(404, "NOT_FOUND", "Unknown asset")
@@ -264,12 +267,17 @@ class LanHandler(BaseHTTPRequestHandler):
             if path.path == "/v1/inbox":
                 if query.get("recipient") != [address]:
                     raise ApiError(403, "WRONG_DEVICE", "Inbox belongs to a different device")
-                inbox = relay.fetch_inbox(user, device, directory_user=query.get("directory_user", [None])[0])
+                reader = relay.store.peek_mail if query.get("delivery") == ["ack"] else None
+                inbox = relay.fetch_inbox(user, device, directory_user=query.get("directory_user", [None])[0], read_mail=reader)
+                if reader:
+                    inbox["delivery"] = "ack"
                 events = relay.store.pending(user, device)
                 if events:
                     inbox["pairings"] = events
                 return 200, inbox
         elif self.command == "POST":
+            if path.path == "/v1/inbox/ack":
+                return 200, relay.store.acknowledge_mail(identity, self.json_body(12288).get("ids"))
             if path.path in ("/v1/pair/create", "/v1/pair/resolve", "/v1/pair/claim", "/v1/pair/ack"):
                 return 200, relay.store.pairing(path.path.rsplit("/", 1)[1], identity, self.json_body(2048))
             body = self.json_body(2 * 1024 * 1024)
@@ -294,6 +302,12 @@ class LanHandler(BaseHTTPRequestHandler):
                     raise ApiError(400, "MISSING_VERSION", "Directory version required")
                 if not guarded and body.get("message_type") != "pq_ack_v1":
                     raise ApiError(400, "EXPECTED_RECEIPT", "Data requires a verified directory")
+                body.pop("envelope_id", None)
+                if guarded and body.get("kind") == "chat" and all(isinstance(body.get(k), str) for k in ("recipient","ciphertext")):
+                    # A retry sends the original ratchet ciphertext. Hash it within this
+                    # authenticated device pair so no extra delivery token crosses the wire.
+                    identity_input = json.dumps([address,body["recipient"],body["ciphertext"]]).encode()
+                    body["envelope_id"] = "t-" + hashlib.sha256(identity_input).hexdigest()[:32]
                 return 201, relay.send_envelope(body, version)
         raise ApiError(404, "NOT_FOUND", "Unknown route")
 

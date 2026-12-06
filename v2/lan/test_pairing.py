@@ -54,3 +54,25 @@ def test_expiry_device_binding_and_durable_release(tmp_path):
         assert reopened.pop_all(*owner) == []
     finally:
         reopened.conn.close()
+
+
+def test_mail_survives_restart_until_own_device_confirms(tmp_path):
+    path = str(tmp_path / "mailbox.sqlite3")
+    owner = ("alice", "phone")
+    store = LanMailbox(path)
+    try:
+        for identifier in ("first", "second"):
+            store.enqueue(dict(envelope_id=identifier, sender="bobby:phone",
+                               recipient_username=owner[0], recipient_device=owner[1]))
+        assert [env["envelope_id"] for env in store.peek_mail(*owner)] == ["first", "second"]
+    finally:
+        store.conn.close()
+    reopened = LanMailbox(path)
+    try:
+        reopened.acknowledge_mail(("alice", "laptop"), ["first"])
+        assert [env["envelope_id"] for env in reopened.peek_mail(*owner)] == ["first", "second"]
+        for _ in range(2):
+            reopened.acknowledge_mail(owner, ["first"])
+        assert [env["envelope_id"] for env in reopened.peek_mail(*owner)] == ["second"]
+    finally:
+        reopened.conn.close()

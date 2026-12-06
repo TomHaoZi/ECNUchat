@@ -91,17 +91,17 @@ async function readFriendDirectory(friend, invite) {
 
 // Only a definitive version conflict, which the relay guarantees was not
 // enqueued, may retry. Track accepted recipients throughout a fan-out.
-async function sendWithDirectory(friend, text, kind, target, delivered) {
+async function sendWithDirectory(friend, text, kind, target, delivered, draft) {
   let directory = cachedDirectory(friend);
   if (!directory || !friend.devices?.length) directory = await readFriendDirectory(friend);
-  const sent = new Set();
+  const sent = new Set(draft ? state.messages.filter(m => m.dir === 'out' && m.localMessageId === draft.id).map(m => m.to_device) : []);
   for (let attempt = 0; attempt < 3; attempt++) {
     const eligible = directory.entries.filter(row => (!target || row.device === target) && trustedEntry(friend, row));
     if (!eligible.length && !sent.size) throw new Error('No verified active device. Add its invite after checking the fingerprint.');
     try {
       for (const entry of eligible) {
         if (sent.has(entry.device)) continue;
-        const guard = {friend, directory, entry};
+        const guard = {friend, directory, entry, draft};
         const tag = await sendToDevice(friend.username, entry.device, text, kind, guard);
         sent.add(entry.device);
         if (delivered) delivered(entry.device, tag);
