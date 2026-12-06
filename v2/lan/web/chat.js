@@ -7,6 +7,20 @@ const lanChat = (() => {
   const colors = ['#E17076','#7BC862','#E5CA77','#65AADD','#EE7AAE','#A695E7','#6EC9CB','#FAA774'];
   const time = new Intl.DateTimeFormat('zh-CN', {hour: '2-digit', minute: '2-digit', hour12: false});
   const themeKey = 'ecnu-chat-lan-theme';
+  document.querySelectorAll('.logout').forEach(button => button.onclick = async () => {
+    button.disabled = true;
+    try {
+      const response = await fetch('/auth/logout', {method: 'POST',
+        headers: {'Content-Type':'application/json'}, body: '{}'});
+      if (!response.ok) throw new Error();
+      localStorage.setItem('ecnu-lan-login-change', crypto.randomUUID());
+      location.replace('/');
+    } catch { button.disabled = false; notify('退出失败，请检查连接后重试。'); }
+  });
+  window.addEventListener('storage', event => {
+    if (event.key === 'ecnu-lan-login-change') location.replace('/');
+  });
+  window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
   let pane = 'chats';
   let peer = '', listVersion = '', shownPeer = '', shownCount = -1, timer;
 

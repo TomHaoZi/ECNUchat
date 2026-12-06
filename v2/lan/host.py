@@ -1,8 +1,6 @@
 """Authenticated same-origin HTTPS adapter for the v2 PWA and Python relay."""
 
 import argparse
-import base64
-import binascii
 import getpass
 import hashlib
 import hmac
@@ -10,6 +8,7 @@ import ipaddress
 import json
 import mimetypes
 import os
+import re
 import secrets
 import sqlite3
 import ssl
@@ -18,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from v2.lan.auth import BrowserAuth
 from v2.lan.tls import certificates
 from v2.relay.relay import ApiError, DIRECTORY_HEADER, Relay, SQLiteStore, USERNAME_RE
 
@@ -27,7 +27,7 @@ DEFAULT_STATE = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "ECNUchat-LA
 
 
 class Devices:
-    """Only the host operator issues credentials. One credential identifies one device."""
+    """Each credential identifies one device. Only the host can add one to an existing name."""
 
     def __init__(self, state):
         state.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -45,7 +45,7 @@ class Devices:
                 return user, device
         return None
 
-    def issue(self, user, password=None):
+    def issue(self, user, password=None, *, new_user=False):
         if not USERNAME_RE.fullmatch(user):
             raise ValueError("Use 3-20 letters, digits or underscores for the username")
         device = "dev-" + secrets.token_hex(8)
@@ -58,6 +58,9 @@ class Devices:
                 if not password or not password.isprintable():
                     raise ValueError("Enter a nonempty password without control characters")
                 db.execute("BEGIN IMMEDIATE")
+                if new_user and db.execute("SELECT 1 FROM logins WHERE user=? UNION ALL "
+                                           "SELECT 1 FROM chosen_logins WHERE user=? LIMIT 1", (user, user)).fetchone():
+                    raise ApiError(409, "NAME_TAKEN", "Username already registered")
                 legacy = db.execute("SELECT 1 FROM logins WHERE user=? AND digest=?",
                                     (user, hashlib.sha256(password.encode()).digest())).fetchone()
                 if legacy or self._chosen_device(db, user, password):
@@ -67,14 +70,7 @@ class Devices:
                 db.execute("INSERT INTO chosen_logins VALUES (?,?,?,?)", (user, device, salt, verifier))
         return device, password
 
-    def authenticate(self, header):
-        try:
-            scheme, encoded = header.split(" ", 1)
-            if scheme.lower() != "basic":
-                return None
-            user, password = base64.b64decode(encoded, validate=True).decode("utf-8").split(":", 1)
-        except (ValueError, UnicodeError, binascii.Error):
-            return None
+    def authenticate(self, user, password):
         with closing(sqlite3.connect(self.path)) as db:
             legacy = db.execute("SELECT user,device FROM logins WHERE digest=? AND user=?",
                                 (hashlib.sha256(password.encode()).digest(), user)).fetchone()
@@ -88,18 +84,18 @@ class LanHandler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def reply(self, status, data, mime="application/json", challenge=False):
+    def reply(self, status, data, mime="application/json", cookie=None):
         if isinstance(data, dict):
             data = json.dumps(data).encode()
         self.send_response(status)
-        if challenge:
-            self.send_header("WWW-Authenticate", 'Basic realm="ECNUchat LAN", charset="UTF-8"')
+        if cookie is not None:
+            self.send_header("Set-Cookie", cookie)
         self.send_header("Content-Type", mime)
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; connect-src 'self'; "
-                         "style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'")
+                         "style-src 'self' 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -112,28 +108,105 @@ class LanHandler(BaseHTTPRequestHandler):
             if (self.headers.get("Origin") not in (None, "https://" + self.server.authority)
                     or (path.path.startswith("/v1/") and self.headers.get("Sec-Fetch-Site") == "cross-site")):
                 raise ApiError(403, "BAD_ORIGIN", "Use the host's chat page")
-            identity = self.server.devices.authenticate(self.headers.get("Authorization", ""))
+            auth = self.server.auth
+            token = auth.token(self.headers.get("Cookie", ""))
+            if path.path.startswith("/auth/") and self.command == "POST":
+                if self.headers.get("Origin") != auth.origin:
+                    raise ApiError(403, "BAD_ORIGIN", "Use the host's login page")
+                self.auth_action(path.path, token)
+                return
+            identity = auth.session(token)
             if not identity:
-                self.reply(401, {"error": "DEVICE_LOGIN_REQUIRED"}, challenge=True)
+                if self.command == "GET" and path.path in ("/", "/index.html"):
+                    self.reply(200, (LAN_WEB / "login.html").read_bytes(), "text/html; charset=utf-8")
+                elif self.command == "GET" and path.path in ("/login.js", "/chat.css", "/icon-192.png",
+                                                             "/vendor/nacl-fast.min.js", "/crypto.js"):
+                    self.asset(path.path, None)
+                else:
+                    self.reply(401, {"error": "DEVICE_LOGIN_REQUIRED"})
                 return
             if not path.path.startswith("/v1/") and self.command == "GET":
                 self.asset(path.path, identity)
+                return
+            if self.headers.get("X-ECNU-Device") != identity[1]:
+                raise ApiError(401, "SESSION_CHANGED", "Sign in with this device")
+            if self.server.relay.store.is_revoked(*identity):
+                auth.logout(token)
+                self.reply(401, {"error": "DEVICE_REVOKED"}, cookie=auth.cookie(""))
                 return
             status, result = self.api(path, identity)
             self.reply(status, result)
         except ApiError as e:
             self.reply(e.status, {"error": e.code, "message": e.message})
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
 
     do_GET = do_POST = handle_request
+
+    def json_body(self, limit):
+        if self.headers.get_content_type() != "application/json":
+            raise ApiError(415, "INVALID_MEDIA_TYPE", "Expected application/json")
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= limit:
+                raise ApiError(413, "INVALID_SIZE", "Body outside allowed size")
+            body = json.loads(self.rfile.read(length))
+            if not isinstance(body, dict):
+                raise ValueError
+            return body
+        except (ValueError, UnicodeError, RecursionError):
+            raise ApiError(400, "INVALID_JSON", "Invalid request body")
+
+    def auth_action(self, path, token):
+        auth = self.server.auth
+        body = self.json_body(8192)
+        if path == "/auth/logout":
+            auth.logout(token)
+            self.reply(200, {"ok": True}, cookie=auth.cookie(""))
+            return
+        if path == "/auth/finish":
+            session = auth.finish(body, token)
+            self.reply(200, {"ok": True}, cookie=auth.cookie(session))
+            return
+        if path not in ("/auth/register", "/auth/login"):
+            raise ApiError(404, "NOT_FOUND", "Unknown route")
+        user, password = body.get("username"), body.get("password")
+        if (not isinstance(user, str) or not USERNAME_RE.fullmatch(user) or not isinstance(password, str)
+                or not password or not password.isprintable()):
+            raise ApiError(400, "INVALID_CREDENTIALS", "Invalid username or password")
+        auth.limit(self.client_address[0])
+        if not auth.slots.acquire(blocking=False):
+            raise ApiError(429, "TOO_MANY_ATTEMPTS", "Try again shortly")
+        try:
+            if path == "/auth/register":
+                if not re.fullmatch(r"[A-Za-z0-9_]{3,20}", user) or not 6 <= len(password) <= 128:
+                    raise ApiError(400, "INVALID_SIGNUP", "Invalid username or password length")
+                device, _ = self.server.devices.issue(user, password, new_user=True)
+            else:
+                identity = self.server.devices.authenticate(user, password)
+                if not identity:
+                    raise ApiError(401, "LOGIN_FAILED", "Incorrect username or password")
+                _, device = identity
+            record = self.server.relay.store.get_device(user, device)
+            if not record and self.server.relay.store.is_revoked(user, device):
+                raise ApiError(403, "DEVICE_REVOKED", "This device has been revoked")
+            previous_key = None
+            if record:
+                previous_key = record.get("identity_key") or (record.get("public_keys") or {}).get("ik_sign_pub")
+                if not isinstance(previous_key, str) or not previous_key:
+                    raise ApiError(403, "DEVICE_KEY_MISMATCH", "Previously registered signing key is unavailable")
+            challenge = auth.begin(user, device, previous_key)
+            challenge["needsBundle"] = record is None
+            self.reply(200, challenge)
+        finally:
+            auth.slots.release()
 
     def asset(self, path, identity):
         name = "index.html" if path == "/" else path.lstrip("/")
         file = (PWA / name).resolve()
         if not file.is_relative_to(PWA):
             raise ApiError(404, "NOT_FOUND", "Unknown asset")
-        if file.relative_to(PWA).as_posix() in {"index.html", "chat.css", "chat.js"}:
+        if file.relative_to(PWA).as_posix() in {"index.html", "chat.css", "chat.js", "login.js"}:
             file = LAN_WEB / file.name
         if file.suffix not in {".js", ".css", ".png", ".json"} and file != LAN_WEB / "index.html":
             raise ApiError(404, "NOT_FOUND", "Unknown asset")
@@ -162,20 +235,14 @@ class LanHandler(BaseHTTPRequestHandler):
                     raise ApiError(403, "WRONG_DEVICE", "Inbox belongs to a different device")
                 return 200, relay.fetch_inbox(user, device, directory_user=query.get("directory_user", [None])[0])
         elif self.command == "POST":
-            if self.headers.get_content_type() != "application/json":
-                raise ApiError(415, "INVALID_MEDIA_TYPE", "Expected application/json")
-            try:
-                length = int(self.headers.get("Content-Length", "0"))
-                if not 0 < length <= 2 * 1024 * 1024:
-                    raise ApiError(413, "INVALID_SIZE", "Body outside allowed size")
-                body = json.loads(self.rfile.read(length))
-                if not isinstance(body, dict):
-                    raise ValueError
-            except (ValueError, UnicodeError):
-                raise ApiError(400, "INVALID_JSON", "Invalid request body")
+            body = self.json_body(2 * 1024 * 1024)
             if path.path == "/v1/devices/register":
                 if (body.get("username"), body.get("device")) != identity:
                     raise ApiError(403, "WRONG_DEVICE", "Registration belongs to a different device")
+                pub = self.server.auth.public_key(device)
+                bundle = body.get("public_keys")
+                if not pub or body.get("identity_key") != pub or not isinstance(bundle, dict) or bundle.get("ik_sign_pub") != pub:
+                    raise ApiError(403, "DEVICE_KEY_MISMATCH", "Use the identity that signed in")
                 return 200, relay.register_device(body)
             if path.path == "/v1/bundles/fetch":
                 if not all(isinstance(body.get(key), str) for key in ("username", "device")):
@@ -206,6 +273,7 @@ def make_server(host, port, state):
     server = ThreadingHTTPServer((host, port), LanHandler)
     server.authority = f"{host}:{server.server_port}"
     server.devices = devices
+    server.auth = BrowserAuth(devices.path, server.authority)
     server.relay = Relay(SQLiteStore(str(state / "mailbox.sqlite3")))
     server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
     return server, ca

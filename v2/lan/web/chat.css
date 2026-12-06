@@ -41,7 +41,11 @@ label,small { font-size: 13px; color: var(--sub); }
 .secondary { background: var(--input); }
 .link { color: var(--blue); }
 #activation { min-height: 100vh; min-height: 100dvh; display: grid; place-items: center; padding: 24px; }
-#register-form { width: min(320px,100%); display: grid; gap: 10px; }
+#register-form,#login-form { width: min(320px,100%); display: grid; gap: 10px; }
+#login-form .show-password { display: flex; gap: 8px; align-items: center; }
+#login-form .show-password input { accent-color: var(--blue); width: 16px; height: 16px; }
+#signup-hint,#login-status { color: var(--sub); font-size: 13px; }
+#login-status:empty { display: none; }
 #register-form p, dialog p { font-size: 13px; line-height: 1.65; color: var(--sub); }
 .logo { border-radius: 50%; background: #3390ec; color: white; width: 72px; height: 72px; margin: 0 auto; display: grid; place-items: center; }
 .logo svg { width: 29px; height: 29px; }

@@ -12,6 +12,7 @@ from contextlib import closing
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from v2.lan.host import make_server
 
@@ -35,8 +36,14 @@ def test_authenticated_mailboxes(lan):
     host, port = server.server_address
     tls = ssl.create_default_context(cadata=ca.read_bytes())
     device, password = server.devices.issue("alice")
-    token = base64.b64encode(("alice:" + password).encode()).decode()
-    auth = {"Authorization": "Basic " + token}
+    origin = "https://" + server.authority
+
+    def post(path, body, headers=None):
+        with closing(http.client.HTTPSConnection(host, port, context=tls)) as client:
+            client.request("POST", path, json.dumps(body), {"Content-Type": "application/json",
+                           "Origin": origin, **(headers or {})})
+            resp = client.getresponse()
+            return resp.status, json.loads(resp.read()), resp.getheader("Set-Cookie")
 
     def get(path, headers):
         with closing(http.client.HTTPSConnection(host, port, context=tls)) as client:
@@ -44,10 +51,34 @@ def test_authenticated_mailboxes(lan):
             resp = client.getresponse()
             return resp.status, resp.read()
 
-    assert get("/", {})[0] == 401
+    status, page = get("/", {})
+    assert status == 200 and "登录".encode() in page and b"ecnu-lan-device" not in page
+    credentials = {"username": "alice", "password": password}
+    assert post("/auth/login", credentials, {"Origin": "https://elsewhere.invalid"})[0] == 403
+    assert post("/auth/register", credentials)[0] == 409
+    assert post("/auth/login", dict(credentials, password="wrong"))[0] == 401
+    status, challenge, _ = post("/auth/login", credentials)
+    assert status == 200 and challenge["device"] == device
+    key = Ed25519PrivateKey.generate()
+    public = base64.b64encode(key.public_key().public_bytes_raw()).decode()
+    proof = {"challenge": challenge["challenge"], "publicKey": public,
+             "signature": base64.b64encode(key.sign(challenge["message"].encode())).decode()}
+    status, _, cookie = post("/auth/finish", proof)
+    assert status == 200 and all(flag in cookie for flag in ("HttpOnly", "Secure", "SameSite=Strict", "Path=/"))
+    assert post("/auth/finish", proof)[0] == 401
+    _, second, _ = post("/auth/login", credentials)
+    assert second["publicKey"] == public
+    other_key = Ed25519PrivateKey.generate()
+    other_proof = {"challenge": second["challenge"],
+                   "publicKey": base64.b64encode(other_key.public_key().public_bytes_raw()).decode(),
+                   "signature": base64.b64encode(other_key.sign(second["message"].encode())).decode()}
+    assert post("/auth/finish", other_proof)[0] == 403
+    assert post("/auth/finish", other_proof)[0] == 401
+    auth = {"Cookie": cookie.split(";")[0], "X-ECNU-Device": device}
     status, page = get("/", auth)
     assert status == 200 and device.encode() in page
     assert json.loads(get("/manifest.json", auth)[1])["name"]
+    assert get("/v1/directory?username=alice", dict(auth, **{"X-ECNU-Device": "different-device"}))[0] == 401
     assert get("/v1/directory?username=alice", {})[0] == 401
     assert get("/v1/inbox?recipient=bobby:phone", auth)[0] == 403
     assert get("/v1/directory?username=alice", dict(auth, Origin="https://other.invalid"))[0] == 403
@@ -56,14 +87,15 @@ def test_authenticated_mailboxes(lan):
         with closing(http.client.HTTPSConnection(host, port, context=tls)) as client:
             client.request("POST", path, json.dumps(body), dict(auth, **{"Content-Type": "application/json"}))
             assert client.getresponse().status == 403
+    assert post("/auth/logout", {}, auth)[0] == 200
+    assert get("/v1/directory?username=alice", auth)[0] == 401
 
 
 def test_chosen_device_password(lan):
     server, _ = lan
     devices = server.devices
     def auth(user, secret):
-        token = base64.b64encode(f"{user}:{secret}".encode()).decode()
-        return devices.authenticate("Basic " + token)
+        return devices.authenticate(user, secret)
     first, _ = devices.issue("alice", "宿舍聊天12")
     second, _ = devices.issue("bobby", "宿舍聊天12")
     assert first != second
@@ -86,25 +118,30 @@ def test_hybrid_chat_on_lan(lan):
         browser = p.chromium.launch(executable_path=find_browser(), args=[
             "--no-proxy-server", "--ignore-certificate-errors-spki-list=" + pin])
         def device(name, chosen_password=None):
-            device_id, password = server.devices.issue(name, chosen_password)
+            signup = name == "alice"
+            device_id, password = (None, chosen_password) if signup else server.devices.issue(name, chosen_password)
             size = {"width": 390, "height": 844} if name == "bobby" else {"width": 1140, "height": 760}
-            ctx = browser.new_context(viewport=size, http_credentials={"username": name, "password": password, "origin": url})
+            ctx = browser.new_context(viewport=size)
             page = ctx.new_page()
             # Keep the ordering of the two real inbox polls deterministic.
             page.add_init_script("window.setInterval = () => 0")
             page.goto(url)
-            assert page.evaluate("isSecureContext && !!crypto.subtle && directoryCacheEnabled()")
             assert page.locator("html").get_attribute("lang") == "zh-CN"
-            if name == "alice":
+            if signup:
                 register_path = "**/v1/devices/register"
                 page.route(register_path, lambda route: route.fulfill(status=503, body="{}"))
-                page.get_by_role("button", name="启用这台设备").click()
+                page.get_by_role("button", name="注册账号", exact=True).click()
+                page.get_by_label("确认密码", exact=True).fill(password)
+            page.get_by_label("用户名", exact=True).fill(name)
+            page.get_by_label("密码", exact=True).fill(password)
+            page.get_by_role("button", name="注册并登录" if signup else "登录", exact=True).click()
+            if signup:
                 pw.expect(page.locator("#status")).to_contain_text("启用失败")
                 original_fingerprint = page.evaluate("state.profile.fingerprint")
                 page.unroute(register_path)
-                page.reload()
-            page.get_by_role("button", name="启用这台设备").click()
+                page.get_by_role("button", name="启用这台设备").click()
             pw.expect(page.get_by_placeholder("搜索")).to_be_visible()
+            assert page.evaluate("isSecureContext && !!crypto.subtle && directoryCacheEnabled()")
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             page.get_by_role("button", name="菜单").click()
             page.locator("#sidebar").get_by_role("button", name="设置", exact=True).click(timeout=2000)
@@ -118,7 +155,8 @@ def test_hybrid_chat_on_lan(lan):
             pw.expect(page.locator("#pair-status")).to_have_text("已复制本机邀请")
             invite = json.loads(page.evaluate("navigator.clipboard.readText()"))
             page.get_by_role("button", name="关闭").click()
-            assert invite["device"] == device_id
+            if device_id:
+                assert invite["device"] == device_id
             if name == "alice":
                 assert invite["fingerprint"] == original_fingerprint
             return page, invite
@@ -196,4 +234,33 @@ def test_hybrid_chat_on_lan(lan):
         receive(bob, "both devices")
         receive(bob2, "both devices")
         assert alice.locator(".bubble", has_text="both devices").count() == 1
+
+        alice.get_by_role("button", name="菜单").click()
+        alice.get_by_role("button", name="设置", exact=True).click()
+        alice.get_by_role("button", name="退出登录").click()
+        pw.expect(alice.get_by_role("button", name="登录", exact=True)).to_be_visible()
+        assert alice.evaluate("fetch('/v1/inbox?recipient=alice').then(r => r.status)") == 401
+
+        # Model an upgrade: only the old relay bundle + browser identity exist.
+        with closing(sqlite3.connect(server.devices.path)) as db, db:
+            db.execute("DELETE FROM browser_keys WHERE device=?", (a["device"],))
+        fresh = browser.new_context()
+        new_page = fresh.new_page()
+        new_page.goto(url)
+        new_page.get_by_label("用户名", exact=True).fill("alice")
+        new_page.get_by_label("密码", exact=True).fill("example-test-secret")
+        new_page.get_by_role("button", name="登录", exact=True).click()
+        pw.expect(new_page.locator("#login-status")).to_contain_text("原浏览器")
+        fresh.close()
+        alice.get_by_label("用户名", exact=True).fill("alice")
+        alice.get_by_label("密码", exact=True).fill("wrong-password")
+        alice.get_by_role("button", name="登录", exact=True).click()
+        pw.expect(alice.locator("#login-status")).to_have_text("用户名或密码不正确。")
+        alice.get_by_label("密码", exact=True).fill("example-test-secret")
+        alice.get_by_role("button", name="登录", exact=True).click()
+        alice.get_by_role("button", name="打开与 bobby 的聊天").click()
+        assert alice.evaluate("state.profile.fingerprint") == a["fingerprint"]
+        pw.expect(alice.locator("#messages")).to_contain_text("LAN reply")
+        send(alice, "signed back in")
+        receive(bob, "signed back in")
         browser.close()

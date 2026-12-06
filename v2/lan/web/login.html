@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#17212b">
+  <title>ECNUchat · 登录</title>
+  <link rel="icon" href="/icon-192.png">
+  <link rel="stylesheet" href="/chat.css">
+</head>
+<body>
+  <main id="activation">
+    <form id="login-form">
+      <span class="logo" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M22 2 11 13M22 2 15 22l-4-9L2 9l20-7z"/></svg></span>
+      <h1>基于ECDH与AES-GCM的<br>端到端加密聊天室</h1>
+      <label for="login-user">用户名</label>
+      <input id="login-user" autocomplete="username" autocapitalize="none" spellcheck="false" required maxlength="20">
+      <label for="login-password">密码</label>
+      <input id="login-password" type="password" autocomplete="current-password" required>
+      <label for="confirm-password" hidden>确认密码</label>
+      <input id="confirm-password" type="password" autocomplete="new-password" hidden>
+      <label class="show-password"><input id="show-password" type="checkbox">显示密码</label>
+      <p id="signup-hint" hidden>用户名可用 3–20 位字母、数字或下划线。密码需 6–128 位。聊天密钥会保存在当前浏览器。</p>
+      <p id="login-status" role="status" aria-live="polite"></p>
+      <button class="primary" id="submit-login" type="submit">登录</button>
+      <button class="link" id="toggle-signup" type="button">注册账号</button>
+    </form>
+  </main>
+  <script src="/vendor/nacl-fast.min.js"></script>
+  <script src="/crypto.js"></script>
+  <script src="/login.js"></script>
+</body>
+</html>

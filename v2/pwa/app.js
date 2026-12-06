@@ -54,7 +54,7 @@ const lanView = lanProfile && typeof lanChat !== 'undefined' ? lanChat : null;
 if (lanProfile) NS = '-lan-' + lanProfile.device;
 var STORE_KEY = 'ecnu-chat-v2' + NS;
 var BC_NAME = 'ecnu-chat-v2-demo';
-var USER_RE = /^[A-Za-z0-9_]{3,20}$/;
+var USER_RE = lanProfile ? /^[A-Za-z0-9_.-]{3,20}$/ : /^[A-Za-z0-9_]{3,20}$/;
 var DEMO_TAG = 'DEMO-NOT-E2EE-REAL';
 var REAL_TAG = 'E2EE classical (X3DH + ratchet)';
 var HYBRID_TAG = 'E2EE hybrid (PQXDH + hybrid ratchet; ML-KEM-768)';
@@ -390,7 +390,9 @@ window.addEventListener('pagehide', () => { if (voice) voice.hangup().catch(() =
 // ---- Real relay client (see ../relay/README.md) ----
 function relayBase() { return (configuredRelayUrl(state.relayUrl) || '').replace(/\/+$/, ''); }
 async function relayJson(path, opts, base = relayBase()) {
+  if (lanView) opts = {...opts, headers: {...opts?.headers, 'X-ECNU-Device': lanProfile.device}};
   var res = await fetch(base + path, opts);
+  if (lanView && res.status === 401) { location.replace('/'); throw new Error('请重新登录。'); }
   var data = null;
   try { data = await res.json(); } catch (e) { /* error body may be empty */ }
   if (!res.ok) throw Object.assign(new Error('relay HTTP ' + res.status + (data?.error ? ' ' + data.error : '')),
@@ -811,6 +813,7 @@ let registering = false;
 $('register-form').addEventListener('submit', async function (ev) {
   ev.preventDefault();
   if (registering) return;
+  if (lanView && !state.profile) { setStatus('', '本机缺少设备密钥，请返回登录。'); return; }
   var username = $('username').value.trim();
   if (!USER_RE.test(username)) { alert('Username must be 3–20 chars: letters, digits, underscore only (same rule as v1).'); return; }
   try {
@@ -938,7 +941,7 @@ $('clear-demo')?.addEventListener('click', function () {
   localStorage.removeItem(STORE_KEY); location.reload();
 });
 $('fetch-inbox').addEventListener('click', fetchInbox);
-setInterval(function () { if (state.mode === 'relay' && state.profile) fetchInbox(); }, 5000);
+setInterval(function () { if (state.mode === 'relay' && state.profile && !state.profile.lanRegistrationPending) fetchInbox(); }, 5000);
 
 // PWA: register the app-shell-only service worker when served over http(s); file:// fails silently and is fine.
 if (!lanProfile && !window.ECNUDesktop && 'serviceWorker' in navigator) { navigator.serviceWorker.register('./sw.js').catch(function () {}); }
@@ -948,3 +951,4 @@ setStatus(state.profile
   ? 'Ready in ' + state.mode + ' mode as ' + state.profile.username + ':' + state.profile.device + '.' + (crypto.subtle ? '' : ' WARNING: SubtleCrypto unavailable here.')
   : 'Ready — register an identity to start.' + (crypto.subtle ? '' : ' WARNING: SubtleCrypto unavailable here; serve over http://localhost.'));
 if (startupRelayError) setStatus(startupRelayError);
+if (lanView && state.profile?.lanRegistrationPending) $('register-form').requestSubmit();

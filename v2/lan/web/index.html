@@ -34,6 +34,7 @@
       <input type="hidden" id="relay-url"><input type="hidden" id="mode" value="relay">
       <p>首次使用会在此浏览器生成聊天密钥。清除网站数据会移除密钥和聊天记录。</p>
       <button class="primary" type="submit">启用这台设备</button>
+      <button type="button" class="link logout">返回登录</button>
     </form>
   </main>
   <main id="workspace" hidden>
@@ -57,6 +58,7 @@
         <h3>主题</h3>
         <div id="themes"><button data-theme="telegram">夜间</button><button data-theme="wechat">微信</button><button data-theme="telegram_light">日间</button></div>
         <button class="menu-item" id="fetch-inbox">收取消息</button>
+        <button class="menu-item logout">退出登录</button>
         <details><summary>本机身份指纹</summary><p id="profile"></p><p>密钥保存在此浏览器中。清除网站数据会移除本机身份。</p></details>
       </section>
       <div id="friend-list"></div>
