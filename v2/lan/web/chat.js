@@ -50,6 +50,7 @@ const lanChat = (() => {
   function openPair() {
     byId('pair-status').textContent = '';
     dialog('pair');
+    lanPairing.clearExpired().catch(() => {}); // Retry housekeeping on the next visit.
   }
   function select(name) {
     showEmoji(false);
@@ -160,27 +161,6 @@ const lanChat = (() => {
     clearTimeout(timer);
     timer = setTimeout(() => { byId('status').textContent = ''; }, 5000);
   }
-  async function addInvite(invite, existing) {
-    if (invite.username === state.profile.username && invite.device === state.profile.device) {
-      notify('这是本机邀请，请粘贴对方设备的邀请。'); return;
-    }
-    const button = byId('add-friend-form').querySelector('button');
-    if (button.disabled) return;
-    button.disabled = true;
-    const friend = existing || {...invite, devices: []};
-    if (!existing) state.friends.push(friend);
-    try {
-      await withRatchet(() => readFriendDirectory(friend, invite));
-      byId('invite').value = '';
-      byId('pair').close();
-      byId('search').value = '';
-      showPane('chats');
-      notify('已核验 ' + invite.username + ' 的设备');
-    } catch (error) {
-      if (!existing) { state.friends = state.friends.filter(item => item !== friend); save(); renderAll(); }
-      notify('设备未能核验，请确认双方使用同一主机并重新核对设备邀请。');
-    } finally { button.disabled = false; }
-  }
   function voiceState(call, active, available) {
     const labels = {inviting:'正在呼叫', ringing:'来电', connecting:'正在连接', 'in-call':'通话中'};
     byId('voice-mute').textContent = call.muted ? '取消静音' : '静音';
@@ -262,5 +242,5 @@ const lanChat = (() => {
   document.querySelectorAll('#themes button').forEach(btn => btn.onclick = () => {
     localStorage.setItem(themeKey, btn.dataset.theme); setTheme(btn.dataset.theme);
   });
-  return {profile, friends, conversation, notify, addInvite, voiceState, updateComposer, get peer() { return peer; }};
+  return {profile, friends, conversation, notify, showChats: () => showPane('chats'), voiceState, updateComposer, get peer() { return peer; }};
 })();

@@ -119,6 +119,8 @@ dialog summary { cursor: pointer; }
 .danger { color: var(--bad); }
 #pins,#profile,#voice-status,#status,#pair-status { overflow-wrap: anywhere; }
 #pair-status { font-size: 13px; display: block; margin-top: 6px; }
+#pair input,#pair select { width: 100%; }
+#target-pin,#issued-code { font: 14px/1.5 Consolas, monospace; overflow-wrap: anywhere; }
 #status:not(:empty) { position: fixed; bottom: max(76px,env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%); width: max-content; max-width: calc(100vw - 32px); padding: 8px 16px; background: var(--input); color: var(--ink); border: 1px solid var(--sub); border-radius: 16px; z-index: 2; font-size: 13px; }
 @media (max-width:799px) {
   #workspace { display: flex; }

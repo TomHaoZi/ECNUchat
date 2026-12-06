@@ -87,19 +87,26 @@
   </main>
   <dialog id="pair">
     <header><h2>添加好友</h2><button class="close" aria-label="关闭">×</button></header>
-    <p>双方当面交换设备邀请，各自在这里粘贴对方的邀请，核验后就能聊天。</p>
-    <button id="copy-invite" class="secondary">复制我的邀请</button>
+    <p>给好友的一台设备生成专用邀请码。对方输入一次，双方就会互加好友。</p>
+    <label for="target-user">要邀请的用户名</label>
+    <input id="target-user" autocapitalize="none" spellcheck="false" autocomplete="off">
+    <button id="find-target" class="secondary">查找设备</button>
+    <div id="target-panel" hidden><label for="target-device">对方设备</label><select id="target-device"></select>
+      <p>请与对方在“设置”里看到的本机身份指纹核对。</p><p id="target-pin"></p>
+      <button id="generate-code" class="secondary">生成邀请码</button></div>
+    <div id="issued-panel" hidden><p id="issued-target"></p><label for="issued-code">我的邀请码</label>
+      <input id="issued-code" readonly spellcheck="false"><button id="copy-code" class="link">复制邀请码</button></div>
     <form id="add-friend-form">
-      <label for="invite">对方的设备邀请</label>
-      <textarea id="invite" rows="3" placeholder="粘贴邀请" required></textarea>
-      <button type="submit" class="primary">核验并添加</button>
+      <label for="invite">对方的邀请码</label>
+      <input id="invite" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="粘贴 22 位邀请码" required>
+      <button type="submit" class="primary">添加好友</button>
     </form>
     <output id="pair-status" role="status"></output>
   </dialog>
   <dialog id="details">
     <header><h2>会话详情</h2><button class="close" aria-label="关闭">×</button></header>
     <h3>设备与身份指纹</h3><div id="pins"></div>
-    <button class="secondary" id="verify-device">核验设备邀请</button>
+    <button class="secondary" id="verify-device">配对好友设备</button>
     <button class="menu-item" id="open-call">语音通话</button>
     <button class="menu-item danger" id="remove-friend">移除好友</button>
   </dialog>
@@ -116,6 +123,6 @@
   <script src="/vendor/mlkem/mlkem-bundle.js"></script>
   <script src="/crypto.js"></script><script src="/crypto-pq.js"></script>
   <script src="/voice-signalling.js"></script><script src="/voice.js"></script>
-  <script src="/directory.js"></script><script src="/chat.js"></script><script src="/app.js"></script>
+  <script src="/directory.js"></script><script src="/chat.js"></script><script src="/pairing.js"></script><script src="/app.js"></script>
 </body>
 </html>

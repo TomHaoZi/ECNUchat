@@ -761,7 +761,7 @@ function fetchInbox() {
   if (!inboxWork) inboxWork = fetchInboxOnce().finally(() => { inboxWork = null; });
   return inboxWork;
 }
-async function fetchInboxOnce() {
+async function fetchInboxOnce(recheckPairing = true) {
   try {
     const friend = directoryCacheEnabled() && currentFriend();
     const scope = directoryScope();
@@ -805,6 +805,9 @@ async function fetchInboxOnce() {
       }
     }
     save(); renderChat();
+    if (lanView && data.pairings?.length && await lanPairing.sync(data.pairings) && recheckPairing) {
+      return fetchInboxOnce(false);
+    }
     setStatus('Inbox fetched from relay: ' + list.length + ' envelope(s).');
   } catch (e) { setStatus('Relay unreachable or inbox failed (' + e.message + ')', '收取失败，请检查与局域网主机的连接。'); }
 }
@@ -856,6 +859,7 @@ $('relay-url').addEventListener('change', function () {
 $('add-friend-form').addEventListener('submit', async function (ev) {
   ev.preventDefault();
   var raw = $('invite').value.trim(); var f = null;
+  if (lanView) return lanPairing.redeem(raw, ev.currentTarget.querySelector('[type=submit]'));
   try { var j = JSON.parse(raw); if (j.username) f = { username: j.username, relay: j.relay || '', fingerprint: j.fingerprint || '', device: j.device || '' }; } catch (e) { /* not JSON */ }
   if (!f) {
     var lines = raw.split(/\n/).map(function (s) { return s.trim(); }).filter(Boolean);
@@ -864,10 +868,6 @@ $('add-friend-form').addEventListener('submit', async function (ev) {
   if (!f) { alert(lanView ? '无法读取邀请，请粘贴对方复制的完整邀请。' : 'Could not parse invite. Use JSON or lines: username, relay URL, fingerprint, [device].'); return; }
   if (!USER_RE.test(f.username)) { alert(lanView ? '邀请中的用户名无效。' : 'Invalid friend username.'); return; }
   const existing = state.friends.find(x => x.username === f.username);
-  if (lanView) {
-    await lanView.addInvite(f, existing);
-    return;
-  }
   if (existing) {
     if (state.mode !== 'relay' || !directoryCacheEnabled()) { alert('Friend already added.'); return; }
     try {
@@ -929,7 +929,7 @@ $('simulate-reply')?.addEventListener('click', async function () {
 $('open-peer-tab')?.addEventListener('click', function () {
   window.open(location.pathname + '?profile=peer', '_blank');
 });
-$('copy-invite').addEventListener('click', function () {
+$('copy-invite')?.addEventListener('click', function () {
   if (!state.profile) { alert('Register first.'); return; }
   var invite = JSON.stringify({ username: state.profile.username, device: state.profile.device, relay: state.relayUrl, fingerprint: state.profile.fingerprint });
   const copyLabel = lanView ? '复制本机设备邀请' : 'Copy your invite:';

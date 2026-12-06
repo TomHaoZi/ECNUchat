@@ -18,8 +18,9 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from v2.lan.auth import BrowserAuth
+from v2.lan.pairing import LanMailbox
 from v2.lan.tls import certificates
-from v2.relay.relay import ApiError, DIRECTORY_HEADER, Relay, SQLiteStore, USERNAME_RE
+from v2.relay.relay import ApiError, DIRECTORY_HEADER, Relay, USERNAME_RE
 
 PWA = Path(__file__).resolve().parents[1] / "pwa"
 LAN_WEB = Path(__file__).resolve().with_name("web")
@@ -206,7 +207,7 @@ class LanHandler(BaseHTTPRequestHandler):
         file = (PWA / name).resolve()
         if not file.is_relative_to(PWA):
             raise ApiError(404, "NOT_FOUND", "Unknown asset")
-        if file.relative_to(PWA).as_posix() in {"index.html", "chat.css", "chat.js", "login.js"}:
+        if file.relative_to(PWA).as_posix() in {"index.html", "chat.css", "chat.js", "login.js", "pairing.js"}:
             file = LAN_WEB / file.name
         if file.suffix not in {".js", ".css", ".png", ".json"} and file != LAN_WEB / "index.html":
             raise ApiError(404, "NOT_FOUND", "Unknown asset")
@@ -230,11 +231,28 @@ class LanHandler(BaseHTTPRequestHandler):
                 return 200, relay.list_devices(target)
             if path.path == "/v1/directory":
                 return 200, relay.directory(target)
+            if path.path == "/v1/pair/active":
+                return 200, {"ids": relay.store.active_ids(identity)}
+            if path.path == "/v1/pair/bundle":
+                peer_device = query.get("device", [""])[0]
+                record = relay.store.get_device(target, peer_device)
+                if not record:
+                    raise ApiError(404, "DEVICE_NOT_READY", "Device is unavailable")
+                # Pairing uses only the signed prekey; no ratchet or KEM
+                # one-time prekeys are needed or consumed by this request.
+                keys = record.get("public_keys") or {}
+                return 200, {key: keys.get(key) for key in ("ik_sign_pub", "ik_dh_pub", "spk_pub", "spk_signature")}
             if path.path == "/v1/inbox":
                 if query.get("recipient") != [address]:
                     raise ApiError(403, "WRONG_DEVICE", "Inbox belongs to a different device")
-                return 200, relay.fetch_inbox(user, device, directory_user=query.get("directory_user", [None])[0])
+                inbox = relay.fetch_inbox(user, device, directory_user=query.get("directory_user", [None])[0])
+                events = relay.store.pending(user, device)
+                if events:
+                    inbox["pairings"] = events
+                return 200, inbox
         elif self.command == "POST":
+            if path.path in ("/v1/pair/create", "/v1/pair/resolve", "/v1/pair/claim", "/v1/pair/ack"):
+                return 200, relay.store.pairing(path.path.rsplit("/", 1)[1], identity, self.json_body(2048))
             body = self.json_body(2 * 1024 * 1024)
             if path.path == "/v1/devices/register":
                 if (body.get("username"), body.get("device")) != identity:
@@ -274,7 +292,7 @@ def make_server(host, port, state):
     server.authority = f"{host}:{server.server_port}"
     server.devices = devices
     server.auth = BrowserAuth(devices.path, server.authority)
-    server.relay = Relay(SQLiteStore(str(state / "mailbox.sqlite3")))
+    server.relay = Relay(LanMailbox(str(state / "mailbox.sqlite3")))
     server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
     return server, ca
 

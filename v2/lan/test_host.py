@@ -3,6 +3,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import sqlite3
 import ssl
 import threading
@@ -106,7 +107,8 @@ def test_chosen_device_password(lan):
         devices.issue("alice", "宿舍聊天12")
 
 
-def test_hybrid_chat_on_lan(lan):
+@pytest.mark.parametrize("old_one_way", [False, True], ids=["fresh", "old-one-way"])
+def test_hybrid_chat_on_lan(lan, old_one_way):
     pw = pytest.importorskip("playwright.sync_api")
     from v2.tests.test_voice_browser import find_browser
     server, ca = lan
@@ -117,14 +119,15 @@ def test_hybrid_chat_on_lan(lan):
     with pw.sync_playwright() as p:
         browser = p.chromium.launch(executable_path=find_browser(), args=[
             "--no-proxy-server", "--ignore-certificate-errors-spki-list=" + pin])
-        def device(name, chosen_password=None):
+        def device(name, chosen_password=None, *, automatic=False):
             signup = name == "alice"
             device_id, password = (None, chosen_password) if signup else server.devices.issue(name, chosen_password)
-            size = {"width": 390, "height": 844} if name == "bobby" else {"width": 1140, "height": 760}
+            size = {"width": 1140, "height": 760} if name == "alice" else {"width": 390, "height": 844}
             ctx = browser.new_context(viewport=size)
             page = ctx.new_page()
             # Keep the ordering of the two real inbox polls deterministic.
-            page.add_init_script("window.setInterval = () => 0")
+            if not automatic:
+                page.add_init_script("window.setInterval = () => 0")
             page.goto(url)
             assert page.locator("html").get_attribute("lang") == "zh-CN"
             if signup:
@@ -150,22 +153,34 @@ def test_hybrid_chat_on_lan(lan):
             page.get_by_role("button", name="夜间", exact=True).click()
             page.get_by_role("button", name="返回聊天").click()
             ctx.grant_permissions(["clipboard-read", "clipboard-write"], origin=url)
-            page.get_by_role("button", name="新建聊天").click()
-            page.get_by_role("button", name="复制我的邀请").click()
-            pw.expect(page.locator("#pair-status")).to_have_text("已复制本机邀请")
-            invite = json.loads(page.evaluate("navigator.clipboard.readText()"))
-            page.get_by_role("button", name="关闭").click()
+            invite = page.evaluate("({username:state.profile.username,device:state.profile.device,fingerprint:state.profile.fingerprint})")
             if device_id:
                 assert invite["device"] == device_id
             if name == "alice":
                 assert invite["fingerprint"] == original_fingerprint
             return page, invite
 
+        def issue(page, target):
+            if page.get_by_role("button", name="返回会话列表").is_visible():
+                page.get_by_role("button", name="返回会话列表").click()
+            page.get_by_role("button", name="新建聊天").click()
+            page.get_by_label("要邀请的用户名").fill(target["username"])
+            page.get_by_role("button", name="查找设备").click()
+            page.locator("#target-device").select_option(target["device"])
+            pw.expect(page.locator("#target-pin")).to_have_text(target["fingerprint"])
+            page.get_by_role("button", name="生成邀请码").click()
+            page.get_by_role("button", name="复制邀请码").click()
+            pw.expect(page.locator("#pair-status")).to_have_text("已复制邀请码")
+            code = page.evaluate("navigator.clipboard.readText()")
+            assert re.fullmatch(r"[A-Za-z0-9_-]{22}", code)
+            page.get_by_role("button", name="关闭").click()
+            return code
+
         def add(page, invite):
             if page.get_by_role("button", name="返回会话列表").is_visible():
                 page.get_by_role("button", name="返回会话列表").click()
             page.get_by_role("button", name="新建聊天").click()
-            page.locator("#invite").fill(json.dumps(invite))
+            page.locator("#invite").fill(invite["code"])
             page.locator("#add-friend-form button").click()
             deadline = time.monotonic() + 5
             while not page.evaluate("d => state.friends.some(f => f.devices.includes(d))", invite["device"]):
@@ -189,23 +204,74 @@ def test_hybrid_chat_on_lan(lan):
                                                             (invite["device"],))]
         alice, a = device("alice", "example-test-secret")
         bob, b = device("bobby")
+        if old_one_way:
+            # The old page stored the invite only on the device that pasted it.
+            alice.evaluate("""async peer => {
+                const f = {...peer, relay:location.origin, devices:[]}; state.friends.push(f);
+                await readFriendDirectory(f, peer);
+            }""", b)
+            alice.get_by_role("button", name="打开与 bobby 的聊天").click()
+            send(alice, "message sent before the upgrade")
+            bob.evaluate("fetchInbox()")
+            assert bob.evaluate("!state.friends.length && state.messages.some(m => m.tag === 'DECRYPT FAILED')")
+        b["code"] = issue(bob, a)
+        bob2, b2 = device("bobby")
+        lookup = hashlib.sha256(("ECNUchat invite lookup v1\n" + b["code"]).encode()).hexdigest()
+        with closing(sqlite3.connect(ca.parent.parent / "mailbox.sqlite3")) as db:
+            offer_blob, = db.execute("SELECT offer FROM pair_invites WHERE id=?", (lookup,)).fetchone()
+        assert b["code"] not in offer_blob
+        sealed = json.loads(offer_blob)["proof"]
+        # Even a copied code plus the actual sealed offer cannot open on another device.
+        assert bob2.evaluate("""s => {
+            const v = unb64(s.replace(/-/g,'+').replace(/_/g,'/'));
+            return !nacl.box.open(v.slice(56),v.slice(32,56),v.slice(0,32),myIdentity().spk.secretKey);
+        }""", sealed)
+        # A copied code cannot be redeemed by another authenticated device.
+        bob2.get_by_role("button", name="新建聊天").click()
+        bob2.locator("#invite").fill(b["code"])
+        bob2.locator("#add-friend-form button").click()
+        pw.expect(bob2.locator("#pair-status")).to_contain_text("指定设备")
+        bob2.get_by_role("button", name="关闭").click()
         bob.get_by_role("button", name="新建聊天").click()
-        bob.locator("#invite").fill(json.dumps(dict(a, fingerprint="0" * 64)))
-        bob.get_by_role("button", name="核验并添加").click()
-        pw.expect(bob.locator("#pair-status")).to_contain_text("未能核验")
+        bob.locator("#invite").fill(b["code"])
+        bob.locator("#add-friend-form button").click()
+        pw.expect(bob.locator("#pair-status")).to_contain_text("本机")
         assert not bob.evaluate("state.friends.length")
         bob.get_by_role("button", name="关闭").click()
+        # Corrupted offer never reaches the claim step or changes any pins.
+        def corrupt_offer(route):
+            body = {"id": lookup, "role": "guest", "peer": json.loads(offer_blob)}
+            proof = body["peer"]["proof"]
+            body["peer"]["proof"] = proof[:90] + ("A" if proof[90] != "A" else "B") + proof[91:]
+            route.fulfill(status=200, json=body)
+        alice.route("**/v1/pair/resolve", corrupt_offer)
+        alice.get_by_role("button", name="新建聊天").click()
+        alice.locator("#invite").fill(b["code"])
+        alice.locator("#add-friend-form button").click()
+        pw.expect(alice.locator("#pair-status")).to_contain_text("核验失败")
+        assert alice.evaluate("state.friends.length") == int(old_one_way)
+        alice.unroute("**/v1/pair/resolve")
+        alice.get_by_role("button", name="关闭").click()
+        bob.context.set_offline(True)
         add(alice, b)
-        add(bob, a)
-        bob.get_by_role("button", name="表情", exact=True).click()
-        bob.get_by_role("button", name="👍", exact=True).click()
-        pw.expect(bob.locator("#message-text")).to_have_value("👍")
+        alice.get_by_role("button", name="表情", exact=True).click()
+        alice.get_by_role("button", name="👍", exact=True).click()
+        pw.expect(alice.locator("#message-text")).to_have_value("👍")
         send(alice, "first LAN secret")
         full, = envelopes(b)
         ct = base64.b64decode(full["pq_ct"], validate=True)
         assert len(ct) == 1088 and full["x3dh"] and not full.get("pq_ref")
         assert "first LAN secret" not in json.dumps(full)
+        bob.context.set_offline(False)
+        bob.reload()
+        # A temporary pin-lookup failure must leave the first message queued.
+        directory_route = "**/v1/directory?username=alice"
+        bob.route(directory_route, lambda route: route.fulfill(status=503, body="{}"))
+        bob.evaluate("fetchInbox()")
+        assert len(envelopes(b)) == 1 and not bob.evaluate("state.friends.length")
+        bob.unroute(directory_route)
         receive(bob, "first LAN secret")
+        pw.expect(bob.locator("#friend-list")).to_contain_text("first LAN secret")
         receipt, = envelopes(a)
         assert receipt["message_type"] == "pq_ack_v1"
         alice.evaluate("fetchInbox()")
@@ -224,11 +290,15 @@ def test_hybrid_chat_on_lan(lan):
         assert bob.evaluate("document.documentElement.scrollWidth <= innerWidth")
         send(bob, "LAN reply")
         receive(alice, "LAN reply")
-        bob2, b2 = device("bobby")
-        add(bob2, a)
+        alice.get_by_role("button", name="新建聊天").click()
+        alice.locator("#invite").fill(b["code"])
+        alice.locator("#add-friend-form button").click()
+        pw.expect(alice.locator("#pair-status")).to_contain_text("已使用")
+        alice.get_by_role("button", name="关闭").click()
         send(alice, "approved devices only")
         receive(bob, "approved devices only")
         assert envelopes(b2) == []
+        b2["code"] = issue(bob2, a)
         add(alice, b2)
         send(alice, "both devices")
         receive(bob, "both devices")
@@ -263,4 +333,16 @@ def test_hybrid_chat_on_lan(lan):
         pw.expect(alice.locator("#messages")).to_contain_text("LAN reply")
         send(alice, "signed back in")
         receive(bob, "signed back in")
+        if not old_one_way:
+            mobile, m = device("carol", automatic=True)
+            m["code"] = issue(mobile, a)
+            mobile.context.set_offline(True)
+            add(alice, m)
+            send(alice, "first mobile message while offline")
+            mobile.context.set_offline(False)
+            # No manual fetch or reciprocal invite: use the normal five-second poll.
+            mobile.get_by_role("button", name="打开与 alice 的聊天").click(timeout=15000)
+            pw.expect(mobile.locator("#messages")).to_contain_text("first mobile message while offline")
+            send(mobile, "mobile can reply")
+            receive(alice, "mobile can reply")
         browser.close()
