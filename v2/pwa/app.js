@@ -47,6 +47,10 @@
  */
 var params = new URLSearchParams(location.search);
 var NS = params.get('profile') ? '-' + params.get('profile').replace(/[^A-Za-z0-9_-]/g, '') : '';
+// Only the authenticated LAN host supplies this element. Each issued login
+// has its own device and browser storage namespace on this origin.
+const lanProfile = document.querySelector('meta[name="ecnu-lan-device"]')?.dataset;
+if (lanProfile) NS = '-lan-' + lanProfile.device;
 var STORE_KEY = 'ecnu-chat-v2' + NS;
 var BC_NAME = 'ecnu-chat-v2-demo';
 var USER_RE = /^[A-Za-z0-9_]{3,20}$/;
@@ -55,8 +59,10 @@ var REAL_TAG = 'E2EE classical (X3DH + ratchet)';
 var HYBRID_TAG = 'E2EE hybrid (PQXDH + hybrid ratchet; ML-KEM-768)';
 
 var state = load();
+if (lanProfile) { state.relayUrl = location.origin; state.mode = 'relay'; }
 const savedRelayUrl = state.relayUrl;
 function configuredRelayUrl(value) {
+  if (lanProfile) return location.origin;
   return window.ECNUDesktop?.resolveRelayUrl ? window.ECNUDesktop.resolveRelayUrl(value) : value;
 }
 var startupRelayError = '';
@@ -74,7 +80,7 @@ function withRatchet(operation) {
   return result;
 }
 var channel = null;
-try { channel = new BroadcastChannel(BC_NAME); } catch (e) { channel = null; }
+try { if (!lanProfile) channel = new BroadcastChannel(BC_NAME); } catch (e) { channel = null; }
 if (channel) {
   channel.onmessage = function (ev) {
     var env = ev.data && ev.data.envelope;
@@ -188,7 +194,7 @@ function isLocalRelay() {
   try { return ['localhost', '127.0.0.1', '[::1]'].includes(new URL(relayBase()).hostname); }
   catch (_) { return false; }
 }
-function referenceExperimentEnabled() { return params.get('pqrefs') !== '0' && isLocalRelay(); }
+function referenceExperimentEnabled() { return params.get('pqrefs') !== '0' && (!!lanProfile || isLocalRelay()); }
 function receiptContext(peerAddress) {
   return { localAddress: meAddress(), remoteAddress: peerAddress };
 }
@@ -234,6 +240,11 @@ function renderProfile() {
   var p = state.profile;
   $('relay-url').value = state.relayUrl || '';
   $('mode').value = state.mode || 'relay';
+  if (lanProfile) {
+    $('username').value = lanProfile.user;
+    $('username').readOnly = $('relay-url').readOnly = true;
+    $('mode').disabled = true;
+  }
   if (!p) { $('profile').innerHTML = 'No identity yet. Register above.'; return; }
   $('profile').innerHTML =
     '<strong>Identity:</strong> ' + esc(p.username) + ':' + esc(p.device) +
@@ -348,6 +359,7 @@ function renderVoice(snapshot) {
   $('voice-status').textContent = status;
   // Keep the identity and relay that authenticated the call until it ends.
   for (const input of $('register-form').elements) input.disabled = active;
+  if (lanProfile) $('mode').disabled = true;
 }
 
 function voiceAction(id, action) {
@@ -638,6 +650,7 @@ async function decryptRelayEnvelope(env) {
   const [senderUser, senderDevice] = senderAddress.split(':');
   const payload = env;
   const friend = directoryCacheEnabled() && state.friends.find(f => f.username === senderUser);
+  if (lanProfile && !friend) throw new Error('Verify the sender device invite first.');
   let pinned, directory;
   if (friend) {
     directory = cachedDirectory(friend) || await readFriendDirectory(friend);
@@ -785,8 +798,8 @@ $('register-form').addEventListener('submit', async function (ev) {
   if (!USER_RE.test(username)) { alert('Username must be 3–20 chars: letters, digits, underscore only (same rule as v1).'); return; }
   try {
     state.relayUrl = configuredRelayUrl($('relay-url').value.trim() || state.relayUrl);
-    state.mode = $('mode').value;
-    var device = (state.profile && state.profile.username === username) ? state.profile.device : randomDeviceId();
+    state.mode = lanProfile ? 'relay' : $('mode').value;
+    var device = lanProfile?.device || ((state.profile && state.profile.username === username) ? state.profile.device : randomDeviceId());
     var id = (state.profile && state.profile.username === username) ? myIdentity() : ECNUcrypto.generateIdentity(username);
     // Same-username re-register keeps the existing PQ identity (and
     // its relay-published bundle); a fresh username gets a fresh PQ
@@ -897,7 +910,7 @@ $('fetch-inbox').addEventListener('click', fetchInbox);
 setInterval(function () { if (state.mode === 'relay' && state.profile) fetchInbox(); }, 5000);
 
 // PWA: register the app-shell-only service worker when served over http(s); file:// fails silently and is fine.
-if (!window.ECNUDesktop && 'serviceWorker' in navigator) { navigator.serviceWorker.register('./sw.js').catch(function () {}); }
+if (!lanProfile && !window.ECNUDesktop && 'serviceWorker' in navigator) { navigator.serviceWorker.register('./sw.js').catch(function () {}); }
 if (state.profile) $('username').value = state.profile.username;
 renderAll();
 setStatus(state.profile

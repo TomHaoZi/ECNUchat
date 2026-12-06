@@ -3,7 +3,7 @@
 // The compact directory is routing metadata. Trust comes from the device's
 // signing-key fingerprint in an invite obtained from the contact.
 function directoryCacheEnabled() {
-  return params.get('dircache') !== '0' && isLocalRelay();
+  return !!lanProfile || (params.get('dircache') !== '0' && isLocalRelay());
 }
 function directoryScope() {
   return JSON.stringify([relayBase(), meAddress(), state.profile.fingerprint]);
