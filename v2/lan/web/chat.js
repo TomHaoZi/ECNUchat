@@ -163,9 +163,21 @@ const lanChat = (() => {
   }
   function voiceState(call, active, available) {
     const labels = {inviting:'正在呼叫', ringing:'来电', connecting:'正在连接', 'in-call':'通话中'};
+    const ended = {
+      'microphone-denied':'麦克风权限未获允许。请检查系统给浏览器的麦克风权限，以及此网站的麦克风权限，然后重新呼叫。',
+      'microphone-missing':'没有找到麦克风，请检查设备或耳机后重新呼叫。',
+      'microphone-busy':'浏览器无法启用麦克风，请检查是否被其他应用占用后重试。',
+      'microphone-failed':'无法启用麦克风，请检查设备和浏览器权限后重试。',
+      failed:'通话连接失败。请确认双方均打开聊天页，且局域网允许两台设备直接互访。',
+      expired:'呼叫已超时，请重新呼叫。', disconnected:'设备之间的连接已中断。'
+    };
     byId('voice-mute').textContent = call.muted ? '取消静音' : '静音';
-    byId('voice-status').textContent = active ? labels[call.state] + ' · ' + call.peer :
-      call.state === 'ended' ? '通话已结束' : available ? '选择要呼叫的设备' : '当前浏览器无法使用麦克风通话';
+    byId('voice-answer').disabled = !!call.awaitingMicrophone;
+    let status = available ? '选择要呼叫的设备' : '当前浏览器无法使用麦克风通话';
+    if (call.awaitingMicrophone) status = '正在启用麦克风，如弹出权限请求，请选择允许。';
+    else if (active) status = labels[call.state] + ' · ' + call.peer;
+    else if (call.state === 'ended') status = ended[call.reason] || '通话已结束';
+    byId('voice-status').textContent = status;
     if (call.state === 'ringing' && !byId('call').open) dialog('call');
   }
   document.querySelectorAll('dialog .close').forEach(btn => btn.onclick = () => btn.closest('dialog').close());

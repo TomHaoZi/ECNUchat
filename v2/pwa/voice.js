@@ -39,9 +39,9 @@
 
     snapshot() {
       if (!this.call) return {...this.last};
-      const {session, muted, connectedAt} = this.call;
+      const {session, muted, connectedAt, awaitingMicrophone} = this.call;
       return {state: session.state, peer: session.peer, role: session.role, callId: session.callId,
-        reason: session.endedReason, muted, connectedAt};
+        reason: session.endedReason, muted, connectedAt, awaitingMicrophone: !!awaitingMicrophone && session.state !== 'ended'};
     }
 
     _begin(session) {
@@ -114,9 +114,22 @@
     }
 
     async _openMedia(ctx) {
-      const stream = await this.getUserMedia({audio: true});
+      ctx.awaitingMicrophone = true;
+      this.onState(this.snapshot());
+      let stream;
+      try {
+        stream = await this.getUserMedia({audio: true});
+      } catch (error) {
+        const reasons = {NotAllowedError: 'microphone-denied', SecurityError: 'microphone-denied',
+          NotFoundError: 'microphone-missing', NotReadableError: 'microphone-busy'};
+        ctx.mediaFailure = reasons[error.name] || 'microphone-failed';
+        throw error;
+      } finally {
+        ctx.awaitingMicrophone = false;
+      }
       if (this.call !== ctx) { stopStream(stream); return false; }
       ctx.local = stream;
+      this.onState(this.snapshot());
       const tracks = stream.getAudioTracks();
       if (!tracks.length) throw Error('Microphone returned no audio track');
       const pc = this.createPeerConnection({iceServers: []});
@@ -206,7 +219,7 @@
         await this._sendDescription(ctx, invite);
       } catch (error) {
         if (this.call !== ctx) return;
-        this._abort(ctx, 'failed');
+        this._abort(ctx, ctx.mediaFailure || 'failed');
         throw error;
       }
     }
@@ -229,7 +242,7 @@
         await this._sendDescription(ctx, signal);
       } catch (error) {
         if (this.call !== ctx) return;
-        this._abort(ctx, ctx.session.endedReason || 'failed');
+        this._abort(ctx, ctx.mediaFailure || ctx.session.endedReason || 'failed');
         throw error;
       }
     }

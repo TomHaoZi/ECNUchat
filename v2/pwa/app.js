@@ -377,7 +377,10 @@ function renderVoice(snapshot) {
 function voiceAction(id, action) {
   $(id).addEventListener('click', async () => {
     try { await action(); }
-    catch (e) { $('voice-status').textContent = (lanView ? '通话失败：' : 'Call error: ') + e.message; }
+    catch (e) {
+      if (lanView && voice?.snapshot().reason?.startsWith('microphone-')) return;
+      $('voice-status').textContent = (lanView ? '通话失败：' : 'Call error: ') + e.message;
+    }
   });
 }
 voiceAction('voice-call', () => voice.start(currentFriend().username + ':' + $('voice-device').value));

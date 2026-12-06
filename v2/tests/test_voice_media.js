@@ -59,6 +59,18 @@ function setup(extra = {}) {
 }
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
+test('answering reports pending microphone permission and keeps its denial after the call ends', async () => {
+  let deny;
+  const h = setup({getUserMedia: () => new Promise((resolve, reject) => { deny = reject; })});
+  await h.controller.receive(PEER, invite());
+  const answering = h.controller.accept();
+  assert.equal(h.states.at(-1).awaitingMicrophone, true);
+  deny(new DOMException('Permission denied', 'NotAllowedError'));
+  await assert.rejects(answering, {name: 'NotAllowedError'});
+  assert.equal(h.controller.snapshot().reason, 'microphone-denied');
+  assert.equal(h.controller.snapshot().awaitingMicrophone, false);
+});
+
 test('caller sends its description before ICE and reports a call only after WebRTC connects', async () => {
   const h = setup();
   await h.controller.start(PEER);
