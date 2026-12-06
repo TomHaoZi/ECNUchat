@@ -84,6 +84,7 @@ const lanChat = (() => {
     }
   }
   function friends() {
+    lanGroupInvites.render();
     byId('open-people').hidden = pane !== 'contacts';
     if (state.profile && !state.profile.lanRegistrationPending) lanSocial.refreshSoon();
     const held = state.pendingGroups?.[0];
@@ -154,7 +155,9 @@ const lanChat = (() => {
     byId('peer-social-card').textContent = f.group ? '' : '@'+contact.username+(person.online?' · 在线':'')+(person.bio?' · '+person.bio:'');
     byId('block-friend').hidden = !!f.group;
     avatar(byId('peer-avatar'), f.group ? f.title : contact.username);
-    byId('fanout').textContent = f.group ? lanGroups.members(f).length+' 位成员'+(devices.length ? '' : ' · 请先配对群成员') :
+    const groupSize = f.group ? lanGroups.members(f).length : 0;
+    byId('fanout').textContent = f.group ? groupSize+' 位成员'+(groupSize === 1 ? ' · 等待好友同意入群' :
+      devices.length ? '' : ' · 请先配对群成员') :
       (devices.length ? devices.length + ' 台已核验设备' : '等待核验设备') +
       (pending ? ' · ' + pending + ' 台待核验' : '');
     updateComposer();

@@ -179,3 +179,8 @@ dialog summary { cursor: pointer; }
 #group-candidates { max-height:32vh; overflow:auto; }
 #group-candidates label { display:flex; align-items:center; gap:10px; padding:7px 0; }
 #group-candidates input { width:auto; margin:0; }
+#mobile-group-request { display: none; background: var(--side); }
+@media (max-width: 799px) { .in-chat #mobile-group-request { display: block; } }
+#group-requests-list article { padding: .8rem 0; border-bottom: 1px solid var(--border); }
+#group-requests-list article p { overflow-wrap: anywhere; margin: .4rem 0; }
+#group-requests-list article button { margin-right: .5rem; }

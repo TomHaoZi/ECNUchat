@@ -13,6 +13,7 @@ import secrets
 import sqlite3
 import ssl
 from contextlib import closing
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -212,7 +213,7 @@ class LanHandler(BaseHTTPRequestHandler):
         file = (PWA / name).resolve()
         if not file.is_relative_to(PWA):
             raise ApiError(404, "NOT_FOUND", "Unknown asset")
-        if file.relative_to(PWA).as_posix() in {"index.html", "chat.css", "chat.js", "login.js", "pairing.js", "media.js", "composer.js", "delivery.js", "groups.js", "social.js", "social.css", "privacy.js", "threads.js", "message-actions.js", "typing.js"}:
+        if file.relative_to(PWA).as_posix() in {"index.html", "chat.css", "chat.js", "login.js", "pairing.js", "media.js", "composer.js", "delivery.js", "groups.js", "group-invites.js", "social.js", "social.css", "privacy.js", "threads.js", "message-actions.js", "typing.js"}:
             file = LAN_WEB / file.name
         if file.suffix not in {".js", ".css", ".png", ".json"} and file != LAN_WEB / "index.html":
             raise ApiError(404, "NOT_FOUND", "Unknown asset")
@@ -284,7 +285,8 @@ class LanHandler(BaseHTTPRequestHandler):
                         relay.store.social.require_directory(identity, directory_user)
                     except ApiError:
                         directory_user = None
-                inbox = relay.fetch_inbox(user, device, directory_user=directory_user, read_mail=reader)
+                read_mail = partial(reader or relay.store.pop_all, allow_groups=self.headers.get("X-ECNU-Group-Consent") == "2")
+                inbox = relay.fetch_inbox(user, device, directory_user=directory_user, read_mail=read_mail)
                 if reader:
                     inbox["delivery"] = "ack"
                     hints = self.server.typing.inbox(address)
@@ -299,7 +301,9 @@ class LanHandler(BaseHTTPRequestHandler):
                 return 200, inbox
         elif self.command == "POST":
             if path.path == "/v1/groups/advance":
-                return 200, relay.store.group_heads.advance(self.json_body(256))
+                if self.headers.get("X-ECNU-Group-Consent") != "2":
+                    raise ApiError(426, "GROUP_UPGRADE_REQUIRED", "请刷新页面后使用入群审批")
+                return 200, relay.store.group_heads.advance(self.json_body(256), address)
             if path.path == "/v1/inbox/ack":
                 return 200, relay.store.acknowledge_mail(identity, self.json_body(12288).get("ids"))
             if path.path in ("/v1/pair/create", "/v1/pair/resolve", "/v1/pair/claim", "/v1/pair/ack"):
@@ -319,6 +323,8 @@ class LanHandler(BaseHTTPRequestHandler):
                 relay.store.social.require_directory(identity, body["username"])
                 return 200, relay.fetch_bundle(body["username"], body["device"])
             if path.path in ("/v1/directory/envelopes", "/v1/envelopes"):
+                if body.get("kind") == "group_meta" and self.headers.get("X-ECNU-Group-Consent") != "2":
+                    raise ApiError(426, "GROUP_UPGRADE_REQUIRED", "请刷新页面后使用入群审批")
                 if body.get("sender") != address:
                     raise ApiError(403, "WRONG_DEVICE", "Sender must match login")
                 guarded = path.path == "/v1/directory/envelopes"

@@ -70,6 +70,7 @@
       </section>
       <button class="menu-item" id="open-people" hidden>新的朋友与黑名单</button>
       <button id="group-pending" class="link" hidden></button>
+      <button id="group-requests-button" class="menu-item" hidden>群聊邀请与申请</button>
       <div id="friend-list"></div>
       <div id="empty-list" class="empty">
         <svg><use href="#i-chat"/></svg><strong>还没有聊天</strong>
@@ -77,6 +78,7 @@
       </div>
     </aside>
     <section id="conversation" aria-label="当前会话">
+      <button id="mobile-group-request" class="link" hidden></button>
       <div id="choose-chat" class="empty">选择一个聊天</div>
       <header id="chat-head" hidden>
         <button class="icon" id="back" aria-label="返回会话列表"><svg><use href="#i-back"/></svg></button>
@@ -145,9 +147,13 @@
       <label id="group-name-label" for="group-name">群名称</label><input id="group-name" maxlength="64" placeholder="使用所选成员的名字">
       <label for="group-search">查找已配对联系人</label><input id="group-search" type="search" placeholder="搜索用户名">
       <div id="group-candidates"></div><p id="group-count"></p>
-      <button id="group-submit" type="submit" class="primary">完成</button>
+      <button id="group-submit" type="submit" class="primary">发送邀请</button>
       <output id="group-error" role="status"></output>
     </form>
+  </dialog>
+  <dialog id="group-requests">
+    <header><h2>群聊邀请与申请</h2><button class="close" aria-label="关闭">×</button></header>
+    <div id="group-requests-list"></div><output id="group-request-error" role="status"></output>
   </dialog>
   <dialog id="details">
     <header><h2>会话详情</h2><button class="close" aria-label="关闭">×</button></header>
@@ -237,6 +243,7 @@
   <script src="/privacy.js"></script>
   <script src="/message-actions.js"></script>
   <script src="/groups.js"></script>
+  <script src="/group-invites.js"></script>
   <script src="/typing.js"></script>
   <script src="/directory.js"></script><script src="/media.js"></script><script src="/chat.js"></script><script src="/composer.js"></script><script src="/pairing.js"></script><script src="/delivery.js"></script><script src="/app.js"></script>
 </body>

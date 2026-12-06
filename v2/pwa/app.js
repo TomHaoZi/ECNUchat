@@ -702,6 +702,7 @@ async function sendViaRelay(f, text, attachment) {
 }
 function postEnvelope(body, guard) {
   const headers = { 'Content-Type': 'application/json' };
+  if (lanView && body.kind === 'group_meta') headers['X-ECNU-Group-Consent'] = '2';
   if (guard) {
     assertDirectoryScope(guard.friend, guard.directory);
     headers['X-Directory-Version'] = guard.directory.version;
@@ -848,7 +849,8 @@ async function fetchInboxOnce(recheckPairing = true) {
     const friend = selected && !selected.group && (lanView ? lanThreads.contact(selected) : selected);
     const scope = directoryScope();
     const query = friend ? '&directory_user=' + encodeURIComponent(friend.username) : '';
-    const data = await relayJson('/v1/inbox?recipient=' + encodeURIComponent(meAddress()) + query + (lanView ? '&delivery=ack' : ''));
+    const data = await relayJson('/v1/inbox?recipient=' + encodeURIComponent(meAddress()) + query + (lanView ? '&delivery=ack' : ''),
+      lanView ? {headers:{'X-ECNU-Group-Consent':'2'}} : undefined);
     if (!state.profile || directoryScope() !== scope) return;
     if (lanView) lanTyping.update(data.typing).catch(() => {});
     if (lanView && data.removed_contacts?.length) await lanSocial.syncRemoved(data.removed_contacts);

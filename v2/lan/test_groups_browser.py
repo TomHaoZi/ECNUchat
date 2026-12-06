@@ -46,11 +46,14 @@ def test_concurrent_group_heads_and_retry(lan):
     heads = server.relay.store.group_heads
     genesis = {"id":"4"*32,"parent":"","head":"a"*64}
     addition = {**genesis,"parent":genesis["head"],"head":"b"*64}
-    assert heads.advance(genesis)["ok"] and heads.advance(addition)["ok"]
+    assert heads.advance(genesis,"alice:pc")["ok"]
+    with pytest.raises(ApiError,match="需要创建群的设备批准"):
+        heads.advance(addition,"bobby:phone")
+    assert heads.advance(addition,"alice:pc")["ok"]
     heads = restart().relay.store.group_heads
-    assert heads.advance(genesis)["ok"] and heads.advance(addition)["ok"]
+    assert heads.advance(genesis,"alice:pc")["ok"] and heads.advance(addition,"alice:pc")["ok"]
     with pytest.raises(ApiError,match="Group membership changed"):
-        heads.advance({**addition,"head":"c"*64})
+        heads.advance({**addition,"head":"c"*64},"alice:pc")
 
 
 def pair(owner, guest, name):
@@ -82,6 +85,26 @@ def send(page, text):
     page.get_by_role("button", name="发送", exact=True).click()
     page.evaluate("ratchetWork")
     page.locator("#messages .out", has_text=text).wait_for()
+
+
+def decide(page, who, button):
+    page.evaluate("fetchInbox()")
+    if not page.locator("#group-requests-button").is_visible() and page.locator("#back").is_visible():
+        page.locator("#back").click()
+    page.locator("#group-requests-button").click()
+    row = page.locator("#group-requests-list article").filter(has=page.get_by_role("button", name=button, exact=True)).filter(has_text=who)
+    row.get_by_role("button", name=button, exact=True).click()
+    page.evaluate("ratchetWork")
+    page.locator("#group-requests .close").click()
+
+
+def invite_member(page, guest):
+    open_group(page)
+    page.locator("#chat-details").click()
+    page.locator("#group-add").click()
+    page.locator(f'#group-candidates input[value="{guest}"]').check()
+    page.locator("#group-submit").click()
+    page.locator("#group-editor").wait_for(state="hidden")
 
 
 def test_encrypted_group_membership_offline_files_and_reload(lan):
@@ -118,6 +141,20 @@ def test_encrypted_group_membership_offline_files_and_reload(lan):
         a.locator('#group-candidates input[value="bobby"]').check()
         a.locator("#group-submit").click()
         pw.expect(a.locator("#peer-name")).to_have_text("读书会")
+        assert a.evaluate("lanGroups.members(currentFriend())") == ["alice"]
+        # A stale tab must leave group traffic available for the upgraded reader.
+        for query in ("", "&delivery=ack"):
+            assert b.evaluate("""async query => (await fetch('/v1/inbox?recipient='+meAddress()+query,
+                {headers:{'X-ECNU-Device':state.profile.device}})).status""",query) == 426
+        b.evaluate("fetchInbox()")
+        assert not b.evaluate("state.groups?.length || 0")
+        decide(b, "读书会", "拒绝")
+        a.evaluate("fetchInbox()")
+        assert a.evaluate("lanGroups.members(currentFriend())") == ["alice"]
+        invite_member(a, "bobby")
+        b.reload()
+        decide(b, "读书会", "同意入群")
+        a.evaluate("fetchInbox()")
         send(a, "入群前的消息")
         b.evaluate("fetchInbox()")
         open_group(b)
@@ -128,13 +165,32 @@ def test_encrypted_group_membership_offline_files_and_reload(lan):
         b.locator("#group-submit").click()
         b.locator("#group-editor").wait_for(state="hidden")
         a.evaluate("fetchInbox()")
+        assert a.evaluate("lanGroups.members(currentFriend())") == ["alice","bobby"]
         c.evaluate("fetchInbox()")
-        # The new member has not verified the creator's signing key yet.
         assert not c.evaluate("state.groups?.length || 0")
         assert "carol" not in a.evaluate("state.friends.map(f=>f.username)")
-        assert a.evaluate("routableDevices(currentFriend()).length") == 0
+        decide(a, "carol", "拒绝")
+        b.evaluate("fetchInbox()")
+        invite_member(b, "carol")
         pair(a, c, "carol")
+        decide(a, "carol", "同意邀请")
         c.evaluate("fetchInbox()")
+        assert not c.evaluate("state.groups?.length || 0")
+        open_group(b)
+        send(b, "等同意期间的消息")
+        b.evaluate("""() => lanMedia.stage(currentFriend(),new Blob(['existing members only']),
+                      {mime:'audio/webm',duration:1})""")
+        assert not server.relay.store.conn.execute("SELECT 1 FROM file_readers WHERE device LIKE 'carol:%'").fetchone()
+        c.evaluate("fetchInbox()")
+        assert not c.evaluate("state.messages.some(m=>m.text==='等同意期间的消息')")
+        server = restart()
+        a.reload()
+        c.reload()
+        decide(c, "读书会", "同意入群")
+        a.evaluate("fetchInbox()")
+        b.evaluate("fetchInbox()")
+        c.evaluate("fetchInbox()")
+        open_group(a)
         open_group(c)
         assert c.evaluate("currentFriend().chain.at(-1).members") == ["alice", "bobby", "carol"]
         assert not c.locator("#messages").get_by_text("入群前的消息").count()
@@ -155,7 +211,7 @@ def test_encrypted_group_membership_offline_files_and_reload(lan):
         assert "ciphertext" in stored
         for content in ("读书会", "离线群消息", "课堂笔记", "chapter seven"):
             assert content not in stored and json.dumps(content, ensure_ascii=True)[1:-1] not in stored
-        assert b.evaluate("state.messages.find(m=>m.attachment).attachment.key") not in stored
+        assert b.evaluate("state.messages.find(m=>m.attachment?.type==='file').attachment.key") not in stored
         server = restart()
         c.context.set_offline(False)
         c.reload()
@@ -174,33 +230,36 @@ def test_encrypted_group_membership_offline_files_and_reload(lan):
         for page in (a, b):
             page.evaluate("fetchInbox()")
             pw.expect(page.locator("#messages")).to_contain_text("收到附件")
-        # Receivers reject invalid transitions even if signed by a real, paired key.
-        validation = c.evaluate("""async () => {
-          const group=currentFriend(), [genesis,head]=group.chain, keys=myIdentity().ikSign;
-          async function sign(fields) {
-            const s={...fields,signer:'carol',device:state.profile.device,publicKey:b64(keys.publicKey)};
-            const data=new TextEncoder().encode(JSON.stringify(['ECNUchat LAN signed group v1',s.id,s.title,s.epoch,
-              s.parent,s.signer,s.device,s.publicKey,s.members]));
+        # Verify independently of the already installed roster. Even a legitimate
+        # owner's signature cannot substitute for a missing or altered guest proof.
+        validation = a.evaluate("""async () => {
+          const [root,first,head]=currentFriend().chain, proof=head.admission, keys=myIdentity().ikSign;
+          async function signed(s,legacy=false) {
+            s={...s};
+            const fields=[s.id,s.title,s.epoch,s.parent,s.signer,s.device,s.publicKey,s.members];
+            const data=new TextEncoder().encode(JSON.stringify(legacy ? ['ECNUchat LAN signed group v1',...fields] :
+              ['ECNUchat LAN approved group v2',...fields,s.admission || null]));
             s.signature=b64(nacl.sign.detached(data,keys.secretKey));
             s.hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',data)),
               n=>n.toString(16).padStart(2,'0')).join('');
             return s;
           }
-          const eight=['alice','bobby','carol','dave','edna','faye','george','helen'];
-          const genesisFor=members=>sign({...genesis,members});
-          const next=fields=>sign({...head,epoch:3,parent:head.hash,members:[...head.members,'dave'],...fields});
-          const candidates=[
-            [await genesisFor(eight)], [await genesisFor([...eight,'ivy'])], [await genesisFor(['alice','bobby'])],
-            [genesis,await sign(head)], [genesis,head,await next({})], [genesis,head,await next({parent:genesis.hash})],
-            [genesis,head,await next({members:['alice','carol','dave']})],
-            [genesis,head,await next({members:[...head.members,'dave','edna']})],
-            [genesis,{...head,title:'unsigned rename'}]
-          ];
-          return Promise.all(candidates.map(async chain=>{
-            try {await lanGroups.verify(chain); return true;} catch {return false;}
-          }));
+          const cases=[head,{...head,admission:null},{...head,admission:first.admission},
+            {...head,admission:{...proof,at:proof.invite.expires}},
+            {...head,admission:{...proof,invite:{...proof.invite,id:'0'.repeat(32)}}},
+            {...head,parent:root.hash},{...head,members:['alice','carol']},
+            {...head,members:[...head.members,'dave','edna']}];
+          const answers=[];
+          for(const s of cases) {
+            try {await lanGroups.verify([root,first,await signed(s)]); answers.push(true);} catch {answers.push(false);}
+          }
+          const legacy={...root,members:['alice','bobby']}; delete legacy.v; delete legacy.admission;
+          const old=await signed(legacy,true);
+          try {await lanGroups.verify([old]); answers.push(true);} catch {answers.push(false);}
+          try {await lanGroups.verify([old],{chain:[old]}); answers.push(true);} catch {answers.push(false);}
+          return answers;
         }""")
-        assert validation == [True, False, False, False, True, False, False, False, False]
+        assert validation == [True, False, False, False, False, False, False, False, False, True]
 
         # Lose the second recipient's HTTP confirmation. A browser restart and
         # re-send must leave exactly one accepted row on every member's device.

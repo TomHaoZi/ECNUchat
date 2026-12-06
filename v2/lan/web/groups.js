@@ -21,8 +21,9 @@ const lanGroups = (() => {
     return [...short].slice(0,32).join('') || '群聊';
   }
   function bytes(s) {
-    return utf8.encode(JSON.stringify(['ECNUchat LAN signed group v1',s.id,s.title,s.epoch,
-      s.parent,s.signer,s.device,s.publicKey,s.members]));
+    const fields = [s.id,s.title,s.epoch,s.parent,s.signer,s.device,s.publicKey,s.members];
+    return utf8.encode(JSON.stringify(s.v === 2 ? ['ECNUchat LAN approved group v2',...fields,s.admission || null] :
+      ['ECNUchat LAN signed group v1',...fields]));
   }
   async function hash(data) {
     return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',data)),
@@ -35,11 +36,15 @@ const lanGroups = (() => {
       e.device === device && e.fingerprint === fingerprint && trustedEntry(f,e));
   }
   async function verify(chain, group) {
-    if (!Array.isArray(chain) || !chain.length || chain.length >= memberLimit) throw Error('群状态链长度无效');
+    if (!Array.isArray(chain) || !chain.length || chain.length > memberLimit) throw Error('群状态链长度无效');
+    const founder = chain[0];
+    // A new device can read an old group's signed prefix only as part of a
+    // modern admission for its own account. Saved legacy membership stays valid.
+    const joiningLegacy = !group && chain.some(s => s?.v === 2 && s.admission?.invite?.guest === state.profile.username);
     let prev, missingPin;
     for (const s of chain) {
       if (!s || typeof s.id !== 'string' || !idPattern.test(s.id) || !validTitle(s.title) || !Array.isArray(s.members) ||
-          s.members.length < 2 || s.members.length > memberLimit || !USER_RE.test(s.signer) ||
+          s.members.length < (s.v === 2 ? 1 : 2) || s.members.length > memberLimit || !USER_RE.test(s.signer) ||
           typeof s.device !== 'string' || !/^[A-Za-z0-9_.-]{1,64}$/.test(s.device) || !/^[A-Za-z0-9+/]{43}=$/.test(s.publicKey) ||
           !/^[A-Za-z0-9+/]{86}==$/.test(s.signature) || !/^[0-9a-f]{64}$/.test(s.hash) ||
           !s.members.every((u,i) => typeof u === 'string' && USER_RE.test(u) && (!i || s.members[i-1] < u))) {
@@ -57,6 +62,16 @@ const lanGroups = (() => {
       }
       const accepted = group?.chain[s.epoch-1];
       if (accepted && accepted.hash !== s.hash) throw Error('群状态与本机已核验的记录冲突');
+      if (s.v === 2) {
+        if (s.signer !== founder.signer || s.device !== founder.device || s.publicKey !== founder.publicKey ||
+            (!prev && (s.members.length !== 1 || s.admission))) throw Error('群名单须由创建群的设备签署');
+        if (prev && !accepted) {
+          const guest = s.members.find(u => !prev.members.includes(u));
+          await lanGroupInvites.verifyAdmission(s.admission,founder,guest);
+        }
+      } else if (s.v !== undefined || prev?.v === 2 || (!accepted && !joiningLegacy)) {
+        throw Error('旧版直接入群已关闭，请重新发送入群邀请');
+      }
       if (!accepted && !missingPin && !pinned(s.signer,s.device,await ECNUcrypto.fingerprintOf(key))) {
         missingPin = Object.assign(Error('请先配对群成员 '+s.signer+' 的签名设备 '+s.device),{waitingForPin:true});
       }
@@ -94,7 +109,7 @@ const lanGroups = (() => {
   }
   async function fanout(job) {
     const peers = devices({chain:job.frame.chain});
-    if (!peers.length) throw Error('请先配对每位群成员的设备');
+    if (!peers.length && members({chain:job.frame.chain}).length > 1) throw Error('请先配对每位群成员的设备');
     for (const address of peers) {
       if (job.sent.includes(address)) continue;
       const [user,device] = address.split(':');
@@ -110,7 +125,7 @@ const lanGroups = (() => {
     const head = last(job.frame.chain);
     if (!job.published) {
       try {
-        await relayJson('/v1/groups/advance',{method:'POST',headers:{'Content-Type':'application/json'},
+        await relayJson('/v1/groups/advance',{method:'POST',headers:{'Content-Type':'application/json','X-ECNU-Group-Consent':'2'},
           body:JSON.stringify({id:head.id,parent:head.parent,head:head.hash})});
       } catch (e) {
         if (e.code !== 'GROUP_HEAD_CHANGED') throw e;
@@ -123,13 +138,46 @@ const lanGroups = (() => {
       persist();
     }
     await fanout(job);
+    if (job.initialInvites) {
+      const {guests,devices} = job.initialInvites;
+      lanGroupInvites.prepare(find('#'+head.id),guests,new Map(devices));
+    }
     state.groupUpdates = state.groupUpdates.filter(item => item !== job);
     persist();
     return find('#'+head.id);
   }
-  async function change(group,title,selected) {
+  // Called while holding the shared ratchet/state lock. Only the founder
+  // signs a singleton genesis or adds one guest with a verified acceptance.
+  async function commit(group,title,admission,groupId,initialInvites) {
+    const prev = group && last(group.chain);
+    const guest = admission?.invite.guest;
+    if (group && (group.chain[0].signer+':'+group.chain[0].device !== meAddress() || !guest)) throw Error('需要群主审批');
+    if (group && members(group).includes(guest)) return group;
+    const users = prev ? [...prev.members,guest].sort() : [state.profile.username];
+    let job = state.groupUpdates?.find(j => last(j.frame.chain).id === groupId &&
+      last(j.frame.chain).parent === (prev?.hash || '') && last(j.frame.chain).admission?.invite.id === admission?.invite.id);
+    if (!job) {
+      const keys = myIdentity().ikSign;
+      const next = {v:2,id:groupId,title,epoch:(prev?.epoch || 0)+1,parent:prev?.hash || '',
+        signer:state.profile.username,device:state.profile.device,publicKey:b64(keys.publicKey),members:users,admission:admission || null};
+      const data = bytes(next);
+      next.hash = await hash(data);
+      next.signature = b64(nacl.sign.detached(data,keys.secretKey));
+      const chain = [...(group?.chain || []),next];
+      await verify(chain,group);
+      job = {frame:frame(chain,'state'),sent:[],wire:{}};
+      if (initialInvites) job.initialInvites = initialInvites;
+      (state.groupUpdates ||= []).push(job);
+      persist();
+    }
+    return publish(job);
+  }
+  async function change(group,title,selected,selectedDevices) {
     return withRatchet(async () => {
-      if (group) group = find(group.username);
+      if (group) {
+        group = find(group.username);
+        if (!group) throw Error('找不到这个群，请重新打开会话');
+      }
       const prev = group && last(group.chain);
       const users = [...(prev?.members || [state.profile.username]),...selected].sort();
       if (!validTitle(title)) throw Error('群名须为 1 至 32 个字符，且不能以 / 开头');
@@ -138,24 +186,15 @@ const lanGroups = (() => {
           !users.every(u => u === state.profile.username || routableDevices(friend(u)).length)) {
         throw Error('请选择已配对的联系人，每个群最多 8 人，每次可邀请一名新成员');
       }
-      let job = state.groupUpdates?.find(j => {
-        const head = last(j.frame.chain);
-        return head.title === title && head.parent === (prev?.hash || '') && head.members.join() === users.join();
-      });
-      if (!job) {
-        const keys = myIdentity().ikSign;
-        const next = {id:prev?.id || id(),title,epoch:(prev?.epoch || 0)+1,parent:prev?.hash || '',
-          signer:state.profile.username,device:state.profile.device,publicKey:b64(keys.publicKey),members:users};
-        const data = bytes(next);
-        next.hash = await hash(data);
-        next.signature = b64(nacl.sign.detached(data,keys.secretKey));
-        const chain = [...(group?.chain || []),next];
-        await verify(chain,group);
-        job = {frame:frame(chain,'state'),sent:[],wire:{}};
-        (state.groupUpdates ||= []).push(job);
-        persist();
+      if (group) lanGroupInvites.prepare(group,selected,selectedDevices);
+      else {
+        const invites = {guests:[...selected].sort(),devices:[...(selectedDevices || [])].sort()};
+        const pending = state.groupUpdates?.find(job => job.frame.chain[0].title === title &&
+          JSON.stringify(job.initialInvites) === JSON.stringify(invites));
+        group = await commit(null,title,null,pending?.frame.chain[0].id || id(),invites);
       }
-      return publish(job);
+      await lanGroupInvites.flush();
+      return group;
     });
   }
   async function send(group,text,attachment) {
@@ -211,6 +250,7 @@ const lanGroups = (() => {
     const [sender_username,sender_device] = env.sender.split(':');
     env = {sender_username,sender_device,timestamp:env.timestamp,attachment_id:env.attachment_id};
     const f = JSON.parse(text);
+    if (f?.v === 2 && f.control) return lanGroupInvites.receive(env,f);
     try { return await accept(env,f,tag); }
     catch (e) {
       if (!e.waitingForPin) throw e;
@@ -221,7 +261,7 @@ const lanGroups = (() => {
     }
   }
   async function resume() {
-    if (!state.pendingGroups?.length && !state.groupUpdates?.length) return;
+    if (!state.pendingGroups?.length && !state.groupUpdates?.length && !lanGroupInvites.hasWork()) return;
     await withRatchet(async () => {
       for (const job of (state.pendingGroups || []).slice()) {
         let received;
@@ -246,13 +286,19 @@ const lanGroups = (() => {
         }
       }
       for (const update of (state.groupUpdates || []).slice()) {
+        if (last(update.frame.chain).v !== 2) {
+          state.groupUpdates = state.groupUpdates.filter(item => item !== update);
+          persist();
+          continue;
+        }
         try { await publish(update); } catch (e) { lanChat.notify(e.message); }
       }
+      await lanGroupInvites.flush();
       renderChat();
     });
   }
   const el = key => document.getElementById(key);
-  let editing, picked = new Set(), submitting = false;
+  let editing, picked = new Set(), selectedDevices = new Map(), submitting = false;
   function refreshEditor() {
     const current = editing ? members(editing) : [state.profile.username];
     const search = el('group-search').value.trim().toLowerCase();
@@ -270,18 +316,30 @@ const lanGroups = (() => {
         refreshEditor();
       };
       label.append(input,document.createTextNode(f.username));
+      const devices = routableDevices(f);
+      if (input.checked && devices.length > 1) {
+        const container = document.createElement('div'), select = document.createElement('select');
+        select.setAttribute('aria-label','接收邀请的设备 · '+f.username);
+        for (const device of devices) select.add(new Option(device,device));
+        if (devices.includes(selectedDevices.get(f.username))) select.value = selectedDevices.get(f.username);
+        select.onchange = () => selectedDevices.set(f.username,select.value);
+        container.append(label,select);
+        return container;
+      }
       return label;
     }));
     if (!candidates.length) el('group-candidates').textContent = '没有匹配的已配对联系人';
     const names = [...picked];
     el('group-name').placeholder = names.length ? suggestedTitle(names) : '使用所选成员的名字';
-    el('group-count').textContent = '已选 '+names.length+' 人 · 群成员 '+(current.length+names.length)+' / 8';
+    el('group-count').textContent = '已选 '+names.length+' 人 · '+(editing && editing.chain[0].signer+':'+editing.chain[0].device !== meAddress() ?
+      '群主通过申请后，对方还须同意入群' : '对方同意后才加入群聊');
     el('group-submit').disabled = submitting || !names.length;
   }
   function editor(group) {
     for (const dialog of document.querySelectorAll('dialog[open]')) dialog.close();
     editing = group;
     picked = new Set();
+    selectedDevices = new Map();
     el('group-search').value = '';
     el('group-name').value = group?.title || '';
     el('group-name').hidden = el('group-name-label').hidden = !!group;
@@ -300,11 +358,12 @@ const lanGroups = (() => {
     try {
       const names = [...picked];
       const title = editing?.title || el('group-name').value.trim() || suggestedTitle(names);
-      const group = await change(editing,title,names);
+      const group = await change(editing,title,names,selectedDevices);
       el('group-editor').close();
       lanChat.openConversation(group.username);
+      lanChat.notify('已提交邀请，可在「群聊邀请与申请」查看进度');
     } catch (e) { el('group-error').textContent = e.message; }
     finally { submitting = false; refreshEditor(); }
   };
-  return {find,devices,members,verify,change,send,receive,resume};
+  return {find,devices,members,verify,change,commit,send,receive,resume,validTitle};
 })();

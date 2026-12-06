@@ -171,13 +171,19 @@ class LanMailbox(SQLiteStore):
             ORDER BY e.created_at,e.rowid LIMIT ?
         """, (username, device, address, address, limit)).fetchall()
 
-    def peek_mail(self, username, device):
+    @staticmethod
+    def check_group_version(envelopes, allow_groups):
+        if not allow_groups and any(env.get("kind") == "group_meta" for env in envelopes):
+            raise ApiError(426, "GROUP_UPGRADE_REQUIRED", "请刷新页面后使用入群审批")
+
+    def peek_mail(self, username, device, *, allow_groups=True):
         with self._lock:
             batch = []
             for row in self.available_mail(username, device, 64):
                 env = json.loads(row["data"])
                 env["timestamp"] = datetime.fromtimestamp(row["created_at"],timezone.utc).isoformat(timespec="milliseconds")
                 batch.append(env)
+            self.check_group_version(batch, allow_groups)
             return batch
 
     def acknowledge_mail(self, identity, ids):
@@ -188,11 +194,13 @@ class LanMailbox(SQLiteStore):
                                   ((*identity, k) for k in ids))
         return {"ok": True}
 
-    def pop_all(self, username, device):
+    def pop_all(self, username, device, *, allow_groups=True):
         # The claim and this snapshot share SQLite's write lock. A first
         # message cannot race past the pairing that made sending it possible.
         with self._lock, self.conn:
             self.conn.execute("BEGIN IMMEDIATE")
             rows = self.available_mail(username, device, -1)
+            envelopes = [json.loads(r["data"]) for r in rows]
+            self.check_group_version(envelopes, allow_groups)
             self.conn.executemany("DELETE FROM envelopes WHERE id=?", ((r["id"],) for r in rows))
-            return [json.loads(r["data"]) for r in rows]
+            return envelopes

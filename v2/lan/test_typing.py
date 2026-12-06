@@ -48,8 +48,11 @@ def test_typing_burst_send_and_thread_scope(peers, lan):
 
 
 def test_group_typing_and_private_conversations(peers):
+    from v2.lan.test_groups_browser import decide
     a,b = peers
     a.evaluate("async()=>lanChat.openConversation((await lanGroups.change(null,'讨论组',['bobby'])).username)")
+    decide(b,"讨论组","同意入群")
+    a.evaluate("fetchInbox()")
     b.evaluate("fetchInbox()")
     with a.expect_response(lambda r:r.url.endswith("/v1/typing")):
         a.locator("#message-text").fill("稿")

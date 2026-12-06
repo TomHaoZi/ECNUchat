@@ -82,7 +82,7 @@ def test_qt_and_web_exchange(lan, tmp_path):
                 pw.expect(recipient.locator("#typing-status")).to_be_visible()
                 sender.get_by_role("button", name="发送", exact=True).click()
                 recipient.locator("#messages .in .bubble",has_text=text).wait_for(timeout=15000)
-            from v2.lan.test_groups_browser import pair, open_group, send
+            from v2.lan.test_groups_browser import pair, open_group, send, decide
             tablet = chrome.new_page(viewport={"width": 768, "height": 1024})
             tablet.goto(origin)
             _, pwd = server.devices.issue("tablet")
@@ -99,6 +99,10 @@ def test_qt_and_web_exchange(lan, tmp_path):
                 desk.locator(f'#group-candidates input[value="{user}"]').check()
             desk.locator("#group-submit").click()
             pw.expect(desk.locator("#peer-name")).to_have_text("读书会")
+            assert desk.evaluate("lanGroups.members(currentFriend())") == ["desktop"]
+            for page in (phone,tablet):
+                decide(page,"读书会","同意入群")
+            desk.evaluate("fetchInbox()")
             for page in (phone,tablet):
                 page.evaluate("fetchInbox()")
                 open_group(page)
