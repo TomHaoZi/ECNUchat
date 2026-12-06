@@ -88,7 +88,7 @@ const lanMedia = (() => {
     return {name:'AES-GCM', iv, additionalData:aad};
   }
   async function request(m, index, data, signal) {
-    const headers = {'X-ECNU-Device':lanProfile.device};
+    const headers = {'X-ECNU-Device':lanProfile.device,'X-ECNU-Group-Epoch':String(lanGroupEpoch)};
     if (data) headers['Content-Type'] = 'application/octet-stream';
     const response = await fetch('/v1/files/'+m.id+'/'+index, {method:data ? 'POST' : 'GET', headers, body:data, cache:'no-store',signal});
     if (response.status === 401) { location.replace('/'); throw Error('请重新登录'); }
@@ -103,6 +103,25 @@ const lanMedia = (() => {
     const iv = crypto.getRandomValues(new Uint8Array(12));
     const cipher = await crypto.subtle.encrypt(cipherParams(m,index,iv),key,bytes);
     return new Blob([iv,cipher]);
+  }
+  async function decryptPart(m,key,index,encrypted) {
+    const buf = new Uint8Array(encrypted);
+    if (buf.length !== Math.min(chunk,m.size-index*chunk)+28) throw Error('附件分片长度不符');
+    try {
+      return await crypto.subtle.decrypt(cipherParams(m,index,buf.subarray(0,12)),key,buf.subarray(12));
+    } catch { throw Error('附件完整性校验失败，请重试'); }
+  }
+  async function openReader(m) {
+    const key = await importKey(m);
+    return async (index,signal) => {
+      if (!Number.isSafeInteger(index) || index < 0 || index >= count(m)) throw Error('附件分片超出范围');
+      signal.throwIfAborted();
+      const encrypted = await request(m,index,undefined,signal);
+      signal.throwIfAborted();
+      const plain = await decryptPart(m,key,index,encrypted);
+      signal.throwIfAborted();
+      return plain;
+    };
   }
   async function makeDraft(m,file) {
     const key = await importKey(m), parts = [];
@@ -164,7 +183,7 @@ const lanMedia = (() => {
     activeManifests.set(peer,m);
     const key = encrypted ? null : await importKey(m);
     const received = new Set((await relayJson('/v1/files',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({id:m.id,size:m.size})})).received);
+      body:JSON.stringify({id:m.id,size:m.size,...(friend.group ? {group:true} : {})})})).received);
     for (let i=0; i<count(m); i++) {
       if (received.has(i)) continue;
       lanComposer.progress(peer, '正在发送 '+m.name+' · '+Math.floor(i/count(m)*100)+'%');
@@ -185,6 +204,35 @@ const lanMedia = (() => {
     });
   }
   const clearChunks = m => local('chunks','delete',IDBKeyRange.bound([m.id,0],[m.id,count(m)]));
+  async function clearGroupStorage(groupFiles, privateFiles) {
+    for (const [peer,draft] of privateDrafts) {
+      if (peer.startsWith('#')) { groupFiles.add(draft.m.id); privateDrafts.delete(peer); }
+      else privateFiles.add(draft.m.id);
+    }
+    const conn = await db();
+    return new Promise((resolve,reject) => {
+      const tx = conn.transaction(['chunks','drafts'],'readwrite');
+      const cursor = tx.objectStore('drafts').openCursor();
+      cursor.onsuccess = () => {
+        const entry = cursor.result;
+        if (entry) {
+          const id = entry.value?.m?.id;
+          if (typeof entry.key === 'string' && entry.key.startsWith('#')) {
+            if (id) groupFiles.add(id);
+            entry.delete();
+          } else if (id) privateFiles.add(id);
+          entry.continue();
+          return;
+        }
+        const chunks = tx.objectStore('chunks');
+        for (const id of groupFiles) {
+          if (!privateFiles.has(id)) chunks.delete(IDBKeyRange.bound([id,0],[id,Infinity]));
+        }
+      };
+      tx.oncomplete = resolve;
+      tx.onabort = () => reject(tx.error || Error('群附件缓存清理失败'));
+    });
+  }
   async function restrict(peer,protectDraft) {
     const active = activeManifests.get(peer);
     if (active && protectDraft) active.privacy = 'high';
@@ -211,7 +259,7 @@ const lanMedia = (() => {
       tx.oncomplete = resolve; tx.onabort = () => reject(tx.error);
     });
   }
-  async function download(m, onProgress, sink, {peer,signal,exporting=false}={}) {
+  async function download(m, onProgress, sink, {peer,signal,exporting=false,previewHead}={}) {
     const key = await importKey(m);
     const parts = [];
     const high = () => lanPrivacy.forMedia(peer,m) === 'high';
@@ -222,17 +270,20 @@ const lanMedia = (() => {
     try {
       for (let i=0; i<count(m); i++) {
         check();
+        if (i === 0 && previewHead && !sink && !exporting) {
+          parts.push(previewHead);
+          onProgress(Math.round(100/count(m)));
+          continue;
+        }
         const id = [m.id,i];
         let encrypted = !high() && await local('chunks','get',id);
         const cached = !!encrypted;
         if (!cached) encrypted = await request(m,i,undefined,signal);
-        const buf = new Uint8Array(encrypted);
-        if (buf.length !== Math.min(chunk, m.size-i*chunk)+28) throw Error('附件分片长度不符');
         let plain;
-        try { plain = await crypto.subtle.decrypt(cipherParams(m,i,buf.subarray(0,12)), key, buf.subarray(12)); }
-        catch {
+        try { plain = await decryptPart(m,key,i,encrypted); }
+        catch (error) {
           if (cached) await local('chunks','delete',id);
-          throw Error('附件完整性校验失败，请重试');
+          throw error;
         }
         check();
         if (i === 0 && exporting && high() && mediaMime(plain)) throw Error('私密媒体仅可临时查看');
@@ -250,5 +301,5 @@ const lanMedia = (() => {
     if (m.type !== 'voice' && !high()) await clearChunks(m).catch(() => {});
     return sink ? null : new Blob(parts,{type:m.type === 'voice' ? m.mime : 'application/octet-stream'});
   }
-  return {stage,upload,pending,discard,parse,label,sizeText,download,running,mediaMime,mediaKind,restrict,limit};
+  return {stage,upload,pending,discard,parse,label,sizeText,download,openReader,chunk,running,mediaMime,mediaKind,restrict,clearGroupStorage,limit};
 })();

@@ -50,6 +50,7 @@ var NS = params.get('profile') ? '-' + params.get('profile').replace(/[^A-Za-z0-
 // Only the authenticated LAN host supplies this element. Each issued login
 // has its own device and browser storage namespace on this origin.
 const lanProfile = document.querySelector('meta[name="ecnu-lan-device"]')?.dataset;
+const lanGroupEpoch = Number(lanProfile?.groupEpoch || 0);
 const lanView = lanProfile && typeof lanChat !== 'undefined' ? lanChat : null;
 if (lanProfile) NS = '-lan-' + lanProfile.device;
 var STORE_KEY = 'ecnu-chat-v2' + NS;
@@ -410,7 +411,8 @@ window.addEventListener('pagehide', () => { if (voice) voice.hangup().catch(() =
 // ---- Real relay client (see ../relay/README.md) ----
 function relayBase() { return (configuredRelayUrl(state.relayUrl) || '').replace(/\/+$/, ''); }
 async function relayJson(path, opts, base = relayBase()) {
-  if (lanView) opts = {...opts, headers: {...opts?.headers, 'X-ECNU-Device': lanProfile.device}};
+  if (lanView) opts = {...opts, headers: {...opts?.headers, 'X-ECNU-Device': lanProfile.device,
+    'X-ECNU-Group-Epoch':String(lanGroupEpoch)}};
   let res;
   try { res = await fetch(base + path, opts); }
   catch (cause) { throw Object.assign(new Error(cause.message, {cause}), {transportFailure:true}); }
@@ -646,6 +648,7 @@ async function sendToDevice(username, device, text, kind, guard) {
     ciphertext: payload.ciphertext, protocol_version: 'v1', message_type: kind === 'call' ? 'call' : 'text',
     dh_pub: payload.dh_pub, n: payload.n, pn: payload.pn, nonce: payload.nonce,
     kind: payload.kind, x3dh: initial || null,
+    ...(lanView && kind === 'group_meta' ? {group_epoch:lanGroupEpoch} : {}),
     ...(lanProfile && kind === 'file' ? {attachment_id: JSON.parse(text).id} : {}),
     ...(lanView && kind === 'group_meta' && guard?.draft?.attachmentId ? {attachment_id:guard.draft.attachmentId} : {}),
     ...(payload.pq_ref ? { pq_ref: payload.pq_ref } : { pq_ct: payload.pq_ct || null })
@@ -1046,15 +1049,24 @@ $('clear-demo')?.addEventListener('click', function () {
   localStorage.removeItem(STORE_KEY); location.reload();
 });
 $('fetch-inbox').addEventListener('click', fetchInbox);
-setInterval(function () { if (state.mode === 'relay' && state.profile && !state.profile.lanRegistrationPending) fetchInbox(); }, 5000);
 
 // PWA: register the app-shell-only service worker when served over http(s); file:// fails silently and is fine.
 if (!lanProfile && !window.ECNUDesktop && 'serviceWorker' in navigator) { navigator.serviceWorker.register('./sw.js').catch(function () {}); }
 if (state.profile) $('username').value = state.profile.username;
 if (lanView) lanDelivery.connectCalls();
-renderAll();
-setStatus(state.profile
-  ? 'Ready in ' + state.mode + ' mode as ' + state.profile.username + ':' + state.profile.device + '.' + (crypto.subtle ? '' : ' WARNING: SubtleCrypto unavailable here.')
-  : 'Ready — register an identity to start.' + (crypto.subtle ? '' : ' WARNING: SubtleCrypto unavailable here; serve over http://localhost.'));
-if (startupRelayError) setStatus(startupRelayError);
-if (lanView && state.profile?.lanRegistrationPending) $('register-form').requestSubmit();
+function startChat() {
+  renderAll();
+  setStatus(state.profile
+    ? 'Ready in ' + state.mode + ' mode as ' + state.profile.username + ':' + state.profile.device + '.' + (crypto.subtle ? '' : ' WARNING: SubtleCrypto unavailable here.')
+    : 'Ready — register an identity to start.' + (crypto.subtle ? '' : ' WARNING: SubtleCrypto unavailable here; serve over http://localhost.'));
+  if (startupRelayError) setStatus(startupRelayError);
+  if (lanView && state.profile?.lanRegistrationPending) $('register-form').requestSubmit();
+  setInterval(function () { if (state.mode === 'relay' && state.profile && !state.profile.lanRegistrationPending) fetchInbox(); }, 5000);
+}
+if (lanView && (state.groupEpoch || 0) !== lanGroupEpoch) {
+  const startAfterReset = () => withRatchet(startChat).catch(error => {
+    setStatus('', '群聊记录清理未完成，将自动重试：'+error.message);
+    setTimeout(startAfterReset,5000);
+  });
+  startAfterReset();
+} else startChat();

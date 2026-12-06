@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
+from v2.lan.group_heads import reset_groups
 from v2.lan.test_host import lan
 from v2.tests.test_voice_browser import find_browser
 
@@ -23,6 +24,10 @@ def test_qt_and_web_exchange(lan, tmp_path):
     if not python and not importlib.util.find_spec("PySide6"):
         pytest.skip("Set ECNU_DESKTOP_PYTHON to the Python environment of the original Qt app")
     server, ca = lan
+    # The temporary server has no clients yet. Exercise both normal entry
+    # points on a host whose old groups have already been dissolved.
+    with server.relay.store._lock:
+        assert reset_groups(server.relay.store.conn)["epoch"] == 1
     origin = "https://" + server.authority
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -142,6 +147,26 @@ def test_qt_and_web_exchange(lan, tmp_path):
             while time.monotonic() < deadline and (not destination.exists() or destination.stat().st_size != len(phone_file)):
                 time.sleep(0.1)
             assert destination.read_bytes() == phone_file
+            # The 96 x 64 VP8 fixture was recorded from eight solid-colour canvas frames.
+            # This exercises the native decoder without requiring a proprietary codec.
+            clip = Path(__file__).with_name("fixtures") / "colors-vp8.webm"
+            phone.locator("#tools-button").click()
+            with phone.expect_file_chooser() as chooser:
+                phone.locator("#pick-file").click()
+            chooser.value.set_files({"name":"本地播放.webm","mimeType":"video/webm","buffer":clip.read_bytes()})
+            phone.locator("#confirm-file").click()
+            phone.locator("#messages .out",has_text="本地播放.webm").wait_for()
+            desk.evaluate("fetchInbox()")
+            desk.get_by_role("button",name="查看 本地播放.webm",exact=True).click()
+            video = desk.locator("#media-view video")
+            pw.expect(video).to_be_visible(timeout=20000)
+            video.evaluate("v => { v.muted = true; void v.play().catch(() => {}); }")
+            desk.wait_for_function("""() => {
+                const v = document.querySelector('#media-view video');
+                return v && new URL(v.currentSrc).pathname.startsWith('/_local_video/') &&
+                    v.videoWidth === 96 && v.currentTime > 0;
+            }""",timeout=15000)
+            desk.locator("#media-view .close").click()
             chrome.close()
     finally:
         proc.terminate()

@@ -21,10 +21,12 @@ const lanGroupInvites = (() => {
     return entry?.fingerprint;
   };
   function fields(i) {
-    return [i.id,i.gid,i.title,i.owner,i.ownerKey,i.inviter,i.guest,i.device,i.pin,i.created,i.expires];
+    const values = [i.id,i.gid,i.title,i.owner,i.ownerKey,i.inviter,i.guest,i.device,i.pin,i.created,i.expires];
+    if (i.resetEpoch) values.push(i.resetEpoch);
+    return values;
   }
   function valid(i) {
-    return i && token(i.id) && token(i.gid) && lanGroups.validTitle(i.title) &&
+    return i && (i.resetEpoch ?? 0) === lanGroupEpoch && token(i.id) && token(i.gid) && lanGroups.validTitle(i.title) &&
       address(i.owner) && address(i.inviter) && typeof i.guest === 'string' && USER_RE.test(i.guest) &&
       deviceName(i.device) && typeof i.pin === 'string' && inviteFingerprint(i.pin) === i.pin &&
       /^[A-Za-z0-9+/]{43}=$/.test(i.ownerKey) && i.owner.split(':')[0] !== i.guest &&
@@ -91,7 +93,7 @@ const lanGroupInvites = (() => {
       const device = selectedDevices?.get(guest) || routableDevices(contact(guest))[0];
       const pin = fingerprint(guest,device), created = Date.now();
       const invite = {id:uuid(),gid:root.id,title:root.title,owner,ownerKey:root.publicKey,inviter:meAddress(),
-        guest,device,pin,created,expires:created+lifetime};
+        guest,device,pin,created,expires:created+lifetime,...(lanGroupEpoch ? {resetEpoch:lanGroupEpoch} : {})};
       if (!valid(invite)) throw Error('请先核验受邀设备');
       const mine = owner === meAddress();
       const row = {invite,status:mine ? 'offered' : 'proposed',out:[]};

@@ -22,6 +22,7 @@ const lanGroups = (() => {
   }
   function bytes(s) {
     const fields = [s.id,s.title,s.epoch,s.parent,s.signer,s.device,s.publicKey,s.members];
+    if (s.resetEpoch) fields.push(s.resetEpoch);
     return utf8.encode(JSON.stringify(s.v === 2 ? ['ECNUchat LAN approved group v2',...fields,s.admission || null] :
       ['ECNUchat LAN signed group v1',...fields]));
   }
@@ -43,7 +44,7 @@ const lanGroups = (() => {
     const joiningLegacy = !group && chain.some(s => s?.v === 2 && s.admission?.invite?.guest === state.profile.username);
     let prev, missingPin;
     for (const s of chain) {
-      if (!s || typeof s.id !== 'string' || !idPattern.test(s.id) || !validTitle(s.title) || !Array.isArray(s.members) ||
+      if (!s || (s.resetEpoch ?? 0) !== lanGroupEpoch || typeof s.id !== 'string' || !idPattern.test(s.id) || !validTitle(s.title) || !Array.isArray(s.members) ||
           s.members.length < (s.v === 2 ? 1 : 2) || s.members.length > memberLimit || !USER_RE.test(s.signer) ||
           typeof s.device !== 'string' || !/^[A-Za-z0-9_.-]{1,64}$/.test(s.device) || !/^[A-Za-z0-9+/]{43}=$/.test(s.publicKey) ||
           !/^[A-Za-z0-9+/]{86}==$/.test(s.signature) || !/^[0-9a-f]{64}$/.test(s.hash) ||
@@ -159,6 +160,7 @@ const lanGroups = (() => {
     if (!job) {
       const keys = myIdentity().ikSign;
       const next = {v:2,id:groupId,title,epoch:(prev?.epoch || 0)+1,parent:prev?.hash || '',
+        ...(lanGroupEpoch ? {resetEpoch:lanGroupEpoch} : {}),
         signer:state.profile.username,device:state.profile.device,publicKey:b64(keys.publicKey),members:users,admission:admission || null};
       const data = bytes(next);
       next.hash = await hash(data);
@@ -247,9 +249,11 @@ const lanGroups = (() => {
     }};
   }
   async function receive(env,text,tag) {
+    if ((env.group_epoch ?? 0) !== lanGroupEpoch) return {};
     const [sender_username,sender_device] = env.sender.split(':');
     env = {sender_username,sender_device,timestamp:env.timestamp,attachment_id:env.attachment_id};
     const f = JSON.parse(text);
+    if (((f?.control ? f.invite : f?.chain?.[0])?.resetEpoch ?? 0) !== lanGroupEpoch) return {};
     if (f?.v === 2 && f.control) return lanGroupInvites.receive(env,f);
     try { return await accept(env,f,tag); }
     catch (e) {

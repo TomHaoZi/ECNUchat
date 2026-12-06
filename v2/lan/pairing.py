@@ -52,7 +52,8 @@ class LanMailbox(SQLiteStore):
         if envelope.get("kind") not in ("file", "group_meta"):
             raise ApiError(400, "INVALID_FILE", "Expected a file envelope")
         with self._lock, self.conn:
-            if self.attachments.grant(envelope["attachment_id"], envelope["sender"], envelope["recipient"]):
+            if self.attachments.grant(envelope["attachment_id"], envelope["sender"], envelope["recipient"],
+                                      group=envelope["kind"] == "group_meta"):
                 super().enqueue(envelope)
 
     def _card(self, identity, proof):
@@ -173,7 +174,7 @@ class LanMailbox(SQLiteStore):
 
     @staticmethod
     def check_group_version(envelopes, allow_groups):
-        if not allow_groups and any(env.get("kind") == "group_meta" for env in envelopes):
+        if not allow_groups and any(env.get("kind") in ("group_meta","retired_group_ratchet") for env in envelopes):
             raise ApiError(426, "GROUP_UPGRADE_REQUIRED", "请刷新页面后使用入群审批")
 
     def peek_mail(self, username, device, *, allow_groups=True):

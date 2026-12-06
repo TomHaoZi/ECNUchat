@@ -27,7 +27,37 @@ const lanDelivery = (() => {
     remember(raw);
     lanPrivacy.reconcile(previousSettings,saved.conversationSettings);
   }
-  function write(run) { return lock('state', () => { synchronize(); return run(); }); }
+  async function synchronizeGroups() {
+    const saved = state.groupEpoch || 0;
+    if (saved === lanGroupEpoch) return;
+    if (saved > lanGroupEpoch) {
+      location.replace('/');
+      throw Error('正在刷新群聊状态');
+    }
+    const groupPeer = peer => typeof peer === 'string' && peer.startsWith('#');
+    const groupFiles = new Set(), privateFiles = new Set();
+    for (const row of [...(state.messages || []),...(state.pendingTexts || [])]) {
+      const id = row.attachment?.id || row.frame?.attachment?.id;
+      if (id) (groupPeer(row.peer) ? groupFiles : privateFiles).add(id);
+    }
+    for (const job of [...(state.pendingGroups || []),...(state.groupUpdates || [])]) {
+      if (job.frame?.attachment?.id) groupFiles.add(job.frame.attachment.id);
+    }
+    await lanMedia.clearGroupStorage(groupFiles,privateFiles);
+    const previous = state;
+    state = {...previous, groupEpoch:lanGroupEpoch, groups:[], groupInvites:[], groupUpdates:[], pendingGroups:[],
+      messages:(previous.messages || []).filter(row => !groupPeer(row.peer)),
+      pendingTexts:(previous.pendingTexts || []).filter(row => !groupPeer(row.peer)),
+      conversationSettings:Object.fromEntries(Object.entries(previous.conversationSettings || {})
+        .filter(([key]) => !key.startsWith('conv/#')))};
+    try { persist(); } catch (e) { state = previous; throw e; }
+    // Previously shipped tabs also listen for this key. Close their old
+    // document, dialogs, recording, and in-flight media readers on migration.
+    localStorage.setItem('ecnu-lan-login-change',crypto.randomUUID());
+  }
+  function write(run) {
+    return lock('state',async () => { synchronize(); await synchronizeGroups(); return run(); });
+  }
   function textDraft(peer,text) {
     const now = Date.now();
     state.pendingTexts = (state.pendingTexts || []).filter(d => now-d.created < 7*86400000);
@@ -76,6 +106,10 @@ const lanDelivery = (() => {
           record(env);
           return;
         }
+        if (env.kind === 'retired_group_ratchet') {
+          await decryptRelayEnvelope({...env,kind:'group_meta'}, () => stage(env));
+          return;
+        }
         await decryptRelayEnvelope(env, async (text,tag,privacy,thread) => {
           if (thread) {
             const entry = lanThreads.receive(env,thread,privacy);
@@ -104,6 +138,9 @@ const lanDelivery = (() => {
           signal = null; throw e;
         }
         signal = null;
+        if (env.kind === 'retired_group_ratchet' || env.kind === 'group_meta' && (env.group_epoch || 0) !== lanGroupEpoch) {
+          record(env); return;
+        }
         record(env,{peer:env.sender_username,dir:'in',from_device:env.sender_device,to_device:state.profile.device,
           ts:Date.now(),tag:'DECRYPT FAILED',text:'消息未能解密'});
       }

@@ -2,16 +2,20 @@
 
 import base64
 import hashlib
+import json
 import os
 import re
 import time
 from pathlib import Path
 
 from cryptography import x509
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import pytest
 
 from v2.lan.test_host import lan
+from v2.lan.video_fixture import make_seekable_video
 from v2.tests.test_voice_browser import find_browser
 
 
@@ -61,35 +65,28 @@ def choose_attachment(page, file):
     chooser.value.set_files(file)
 
 
-def test_file_resume_save_and_voice_messages(media_pair, tmp_path):
+def test_file_resume_save_and_voice_messages(media_pair, tmp_path, monkeypatch, record_property):
     pw, alice, bob, server = media_pair
     bob.context.set_offline(True)
     # Interrupt a later chunk. Reload both pages and use the visible retry button.
     mb = int(os.environ.get("ECNU_MEDIA_TEST_MIB","3"))
     file = tmp_path / ("课堂视频.mp4" if mb >= 32 else "课堂资料.bin")
-    block = os.urandom(1024*1024)
-    with file.open("wb") as stream:
-        remaining = mb * len(block)
-        if mb >= 32:
-            # Use a decodable MP4 at the chosen wire size. Its ISO BMFF
-            # free-space box pads the test clip without modifying its frames.
-            clip = (Path(__file__).resolve().parents[2] / "docs/media/ui-demo.mp4").read_bytes()
-            stream.write(clip)
-            remaining -= len(clip)
-            stream.write(remaining.to_bytes(4, "big") + b"free")
-            remaining -= 8
-        while remaining:
-            length = min(remaining, len(block))
-            stream.write(block[:length])
-            remaining -= length
+    if mb >= 32:
+        seek_time = make_seekable_video(file, size_mib=mb)
+    else:
+        with file.open("wb") as stream:
+            for _ in range(mb):
+                stream.write(os.urandom(1024*1024))
     with file.open("rb") as stream:
+        prefix = stream.read(64)
+        stream.seek(0)
         source_digest = hashlib.file_digest(stream, "sha256")
     alice.route("**/v1/files/*/1", lambda r: r.abort())
     choose_attachment(alice, file)
     alice.locator("#confirm-file").click()
     pw.expect(alice.locator("#resume-file")).to_be_visible(timeout=60000)
     first = server.relay.store.conn.execute("SELECT id,data FROM file_chunks WHERE n=0").fetchone()
-    assert first and block[:64] not in first[1]
+    assert first and prefix not in first[1]
     alice.unroute("**/v1/files/*/1")
     alice.reload()
     alice.locator(".contact").click()
@@ -107,6 +104,25 @@ def test_file_resume_save_and_voice_messages(media_pair, tmp_path):
     bob.locator(".contact").click()
     save = bob.get_by_role("button",name="保存 "+file.name,exact=True)
     pw.expect(save).to_be_visible(timeout=15000)
+    # Independently decode two on-wire chunks using the manifest that reached
+    # the recipient through the ratchet. The relay has neither this key nor
+    # the plaintext. Index/file/length binding also applies to random seeks.
+    manifest = bob.evaluate("state.messages.find(m=>m.attachment?.type==='file').attachment")
+    aes = AESGCM(base64.b64decode(manifest["key"], validate=True))
+    assert len(base64.b64decode(manifest["key"])) == 32
+    rows = server.relay.store.conn.execute(
+        "SELECT n,data FROM file_chunks WHERE id=? ORDER BY n LIMIT 2", (manifest["id"],)
+    ).fetchall()
+    with file.open("rb") as original:
+        for n, data in rows:
+            fields = ["ecnu-lan-file-v1", manifest["id"], manifest["size"], n, mb]
+            aad = json.dumps(fields, separators=(",", ":")).encode()
+            assert aes.decrypt(data[:12], data[12:], aad) == original.read(1024*1024)
+            for pos, value in ((1, "other-file"), (2, manifest["size"]+1), (3, n+1), (4, mb+1)):
+                changed = fields.copy()
+                changed[pos] = value
+                with pytest.raises(InvalidTag):
+                    aes.decrypt(data[:12], data[12:], json.dumps(changed, separators=(",", ":")).encode())
     # Exercise the ordinary browser download (also the mobile fallback).
     bob.evaluate("window.showSaveFilePicker = undefined")
     with bob.expect_download(timeout=240000) as download:
@@ -136,15 +152,36 @@ def test_file_resume_save_and_voice_messages(media_pair, tmp_path):
             return Array.from(new Uint8Array(hash),b => b.toString(16).padStart(2,'0')).join('');
         }""")
         assert digest == source_digest.hexdigest()
-        assert bob.locator("#messages .media-card video").count() == 0
+        if mb > 32:
+            assert bob.locator("#messages .media-card video").count() == 0
+        reads = []
+        attachments = server.relay.store.attachments
+        real_read = attachments.read
+        def observe_read(blob, viewer, index):
+            data = real_read(blob, viewer, index)
+            if blob == manifest["id"]:
+                reads.append((index,len(data)))
+            return data
+        monkeypatch.setattr(attachments,"read",observe_read)
         bob.get_by_role("button", name="查看 "+file.name, exact=True).click()
         video = bob.locator("#media-view video")
         pw.expect(video).to_be_visible(timeout=240000)
-        assert video.evaluate("""async v => {
-            await v.play();
-            await new Promise(resolve => v.addEventListener('timeupdate', resolve, {once:true}));
-            return v.videoWidth > 0 && v.currentTime > 0;
-        }""")
+        video.evaluate("v => { void v.play().catch(() => {}); }")
+        bob.wait_for_function("""() => {
+            const v = document.querySelector('#media-view video');
+            return v && v.videoWidth > 0 && v.currentTime > 0;
+        }""",timeout=30000)
+        record_property("startup_chunk_requests",len(reads))
+        record_property("startup_ciphertext_bytes",sum(length for _,length in reads))
+        assert 0 < len({i for i,_ in reads}) < mb
+        video.evaluate("(v, at) => { v.currentTime = at; }",seek_time)
+        bob.wait_for_function("""at => {
+            const v = document.querySelector('#media-view video');
+            return v && !v.seeking && v.readyState >= 2 && v.videoWidth > 0 && v.currentTime >= at-0.05;
+        }""",arg=seek_time,timeout=30000)
+        record_property("through_seek_ciphertext_bytes",sum(length for _,length in reads))
+        assert mb-1 in {i for i,_ in reads}
+        assert len({i for i,_ in reads}) < mb
         bob.locator("#media-view .close").click()
     # A modified ciphertext cannot open a download.
     damage = bytes([first[1][0]^1]) + first[1][1:]

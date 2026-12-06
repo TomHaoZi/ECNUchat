@@ -40,12 +40,17 @@ const lanPrivacy = (() => {
     queueMicrotask(() => { if (prefs(row.peer).protectedAt === stamp) mediaChanged(row.peer); });
     return undo;
   }
-  function mediaChanged(peer) {
-    lanComposer.privacyChanged?.(peer,true).catch(error => lanChat.notify('本地媒体清理失败：'+error.message));
+  function mediaChanged(peer,raised=true) {
+    lanComposer.privacyChanged?.(peer,raised).catch(error => lanChat.notify('本地媒体清理失败：'+error.message));
   }
   function reconcile(previous, current) {
-    for (const [k,option] of Object.entries(current || {})) {
-      if (k.startsWith('conv/') && option.protectedAt && option.protectedAt !== previous?.[k]?.protectedAt) mediaChanged(k.slice(5));
+    for (const k of new Set([...Object.keys(previous || {}),...Object.keys(current || {})])) {
+      if (!k.startsWith('conv/')) continue;
+      const before = previous?.[k], after = current?.[k];
+      const raised = after?.protectedAt && after.protectedAt !== before?.protectedAt;
+      if (raised || (before?.privacy === 'high') !== (after?.privacy === 'high')) {
+        mediaChanged(k.slice(5),!!raised || after?.privacy === 'high');
+      }
     }
   }
   async function update(peer, patch) {

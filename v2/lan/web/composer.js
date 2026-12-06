@@ -211,15 +211,29 @@ const lanComposer = (() => {
     if (job.signal.aborted || !job.owner.isConnected && !job.keepOnRender) throw new DOMException('已取消','AbortError');
   }
   async function decodePreview(m,job,onProgress) {
-    const blob = await lanMedia.download(m,onProgress,undefined,job);
+    const read = await lanMedia.openReader(m);
+    const head = await read(0,job.signal);
     checkRead(job);
-    const mime = lanMedia.mediaMime(await blob.slice(0,1024).arrayBuffer());
+    const mime = lanMedia.mediaMime(head.slice(0,1024));
     if (!decoderTypes.has(mime)) throw Error('文件不是支持预览的图片或视频');
     const video = mime.startsWith('video/');
     const node = document.createElement(video ? 'video' : 'img');
     if (video && !node.canPlayType(mime)) throw Error('此浏览器无法播放这种视频');
-    checkRead(job);
-    const url = URL.createObjectURL(blob.slice(0,blob.size,mime));
+    let url;
+    function failed(error) {
+      if (job.signal.aborted) return;
+      if (viewerJob === job) el('media-status').textContent = '预览失败：'+error.message;
+      node.remove();
+      job.close();
+    }
+    if (video) {
+      url = await lanVideo.open(m.size,mime,head,read,job.signal,failed);
+      checkRead(job);
+    } else {
+      const blob = await lanMedia.download(m,onProgress,undefined,{...job,previewHead:head});
+      checkRead(job);
+      url = URL.createObjectURL(blob.slice(0,blob.size,mime));
+    }
     let released = false;
     const release = () => {
       if (released) return;
@@ -227,12 +241,12 @@ const lanComposer = (() => {
       if (video) node.pause();
       node.removeAttribute('src');
       if (video) node.load();
-      URL.revokeObjectURL(url);
+      else URL.revokeObjectURL(url);
     };
     job.signal.addEventListener('abort',release,{once:true});
     try {
       if (video) {
-        node.playsInline = true; node.preload = 'auto';
+        node.playsInline = true; node.preload = 'metadata';
         await new Promise((resolve,reject) => {
           const timeout = setTimeout(() => done(Error('视频解码超时')),30000);
           function done(err) {
@@ -246,6 +260,7 @@ const lanComposer = (() => {
           node.onerror = () => done(Error('此浏览器无法解码这段视频'));
           node.src = url;
         });
+        node.onerror = () => failed(Error('此浏览器无法继续解码这段视频'));
       } else {
         node.alt = m.name; node.src = url;
         await node.decode();
@@ -261,7 +276,10 @@ const lanComposer = (() => {
     viewerJob?.close(); viewerJob = null;
     el('media-content').replaceChildren(); el('media-status').textContent = el('media-title').textContent = '';
   }
-  viewer.addEventListener('close',() => { if (!viewer.open) clearViewer(); });
+  // Native dialog close events run in a later animation frame. Revoke the
+  // capability as soon as the open attribute disappears, including for Esc.
+  new MutationObserver(() => { if (!viewer.open) clearViewer(); })
+    .observe(viewer,{attributes:true,attributeFilter:['open']});
   function closeViewer() { if (viewer.open) viewer.close(); clearViewer(); }
   async function view(m,peer) {
     clearViewer();
@@ -411,6 +429,8 @@ const lanComposer = (() => {
     cancelRecording(); stopPlayback(); showTools(false); el('transfer').hidden = true;
   }
   window.addEventListener('pagehide',leave);
+  for (const button of document.querySelectorAll('.logout')) button.addEventListener('click',leave,{capture:true});
+  window.addEventListener('storage',ev => { if (ev.key === 'ecnu-lan-login-change') leave(); });
   document.addEventListener('visibilitychange',() => { if (document.hidden && viewer.open) closeViewer(); });
   return {card,leave,refreshDraft,progress,showFiles,showTools,setVoiceMode,cancelRecording,stopPlayback,privacyChanged};
 })();

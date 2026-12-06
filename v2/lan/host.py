@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from v2.lan.auth import BrowserAuth
 from v2.lan.attachments import CHUNK
+from v2.lan.group_heads import reset_groups
 from v2.lan.pairing import LanMailbox
 from v2.lan.tls import certificates
 from v2.lan.typing import Typing
@@ -141,6 +142,11 @@ class LanHandler(BaseHTTPRequestHandler):
                 auth.logout(token)
                 self.reply(401, {"error": "DEVICE_REVOKED"}, cookie=auth.cookie(""))
                 return
+            epoch = self.server.relay.store.group_heads.epoch()
+            if self.headers.get("X-ECNU-Group-Epoch", "0") != str(epoch):
+                # Even previously deployed pages reload their authenticated HTML
+                # on 401. Keep the cookie so the new page can clean local history.
+                raise ApiError(401, "GROUP_RESET_REQUIRED", "请刷新页面同步群聊")
             status, result = self.api(path, identity)
             self.reply(status, result, "application/octet-stream" if isinstance(result, bytes) else "application/json")
         except ApiError as e:
@@ -213,7 +219,7 @@ class LanHandler(BaseHTTPRequestHandler):
         file = (PWA / name).resolve()
         if not file.is_relative_to(PWA):
             raise ApiError(404, "NOT_FOUND", "Unknown asset")
-        if file.relative_to(PWA).as_posix() in {"index.html", "chat.css", "chat.js", "login.js", "pairing.js", "media.js", "composer.js", "delivery.js", "groups.js", "group-invites.js", "social.js", "social.css", "privacy.js", "threads.js", "message-actions.js", "typing.js"}:
+        if file.relative_to(PWA).as_posix() in {"index.html", "chat.css", "chat.js", "login.js", "pairing.js", "media.js", "composer.js", "delivery.js", "groups.js", "group-invites.js", "social.js", "social.css", "privacy.js", "threads.js", "message-actions.js", "typing.js", "video-stream.js", "video-worker.js"}:
             file = LAN_WEB / file.name
         if file.suffix not in {".js", ".css", ".png", ".json"} and file != LAN_WEB / "index.html":
             raise ApiError(404, "NOT_FOUND", "Unknown asset")
@@ -222,7 +228,8 @@ class LanHandler(BaseHTTPRequestHandler):
         data = file.read_bytes()
         if file == LAN_WEB / "index.html":
             user, device = identity
-            meta = f'<meta name="ecnu-lan-device" data-user="{user}" data-device="{device}">'
+            epoch = self.server.relay.store.group_heads.epoch()
+            meta = f'<meta name="ecnu-lan-device" data-user="{user}" data-device="{device}" data-group-epoch="{epoch}">'
             data = data.replace(b"</head>", meta.encode() + b"</head>")
         self.reply(200, data, mimetypes.guess_type(name)[0] or "application/octet-stream")
 
@@ -239,7 +246,8 @@ class LanHandler(BaseHTTPRequestHandler):
             return 200, relay.store.social.request(self.command, path.path.removeprefix("/v1/social/"), identity, body)
         if path.path == "/v1/files" and self.command == "POST":
             data = self.json_body(256)
-            return 200, relay.store.attachments.begin(data.get("id"), address, data.get("size"))
+            return 200, relay.store.attachments.begin(data.get("id"), address, data.get("size"),
+                                                      group=data.get("group") is True)
         chunk = re.fullmatch(r"/v1/files/([0-9a-f]{32})/([0-9]{1,3})", path.path)
         if chunk:
             blob, index = chunk[1], int(chunk[2])
@@ -323,8 +331,14 @@ class LanHandler(BaseHTTPRequestHandler):
                 relay.store.social.require_directory(identity, body["username"])
                 return 200, relay.fetch_bundle(body["username"], body["device"])
             if path.path in ("/v1/directory/envelopes", "/v1/envelopes"):
+                if body.get("kind") == "retired_group_ratchet":
+                    raise ApiError(400, "INVALID_KIND", "Reserved envelope type")
                 if body.get("kind") == "group_meta" and self.headers.get("X-ECNU-Group-Consent") != "2":
                     raise ApiError(426, "GROUP_UPGRADE_REQUIRED", "请刷新页面后使用入群审批")
+                if body.get("kind") == "group_meta":
+                    epoch = body.get("group_epoch", 0)
+                    if type(epoch) is not int or epoch != relay.store.group_heads.epoch():
+                        raise ApiError(409, "GROUP_DISSOLVED", "群消息已过期")
                 if body.get("sender") != address:
                     raise ApiError(403, "WRONG_DEVICE", "Sender must match login")
                 guarded = path.path == "/v1/directory/envelopes"
@@ -346,6 +360,32 @@ class LanHandler(BaseHTTPRequestHandler):
         raise ApiError(404, "NOT_FOUND", "Unknown route")
 
 
+def lock_host_state(state, *, exclusive=False):
+    lock = sqlite3.connect(state / "host-lock.sqlite3", timeout=0, check_same_thread=False)
+    try:
+        if exclusive:
+            lock.execute("BEGIN EXCLUSIVE")
+        else:
+            # Other listening addresses can share this state. An offline
+            # maintenance command needs every serving process to release it.
+            lock.execute("BEGIN")
+            lock.execute("SELECT count(*) FROM sqlite_master").fetchone()
+    except sqlite3.OperationalError as error:
+        lock.close()
+        raise ValueError("Stop the LAN host before changing this mailbox") from error
+    return lock
+
+
+class LanServer(ThreadingHTTPServer):
+    def server_close(self):
+        try:
+            super().server_close()
+        finally:
+            if getattr(self, "state_lock", None):
+                self.state_lock.close()
+                self.state_lock = None
+
+
 def make_server(host, port, state):
     ip = ipaddress.IPv4Address(host)
     if not any(ip in net for net in PRIVATE_NETWORKS):
@@ -355,13 +395,18 @@ def make_server(host, port, state):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(certificate, key)
-    server = ThreadingHTTPServer((host, port), LanHandler)
-    server.authority = f"{host}:{server.server_port}"
-    server.devices = devices
-    server.auth = BrowserAuth(devices.path, server.authority)
-    server.relay = Relay(LanMailbox(str(state / "mailbox.sqlite3")))
-    server.typing = Typing(server.relay.store)
-    server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+    server = LanServer((host, port), LanHandler)
+    try:
+        server.state_lock = lock_host_state(state)
+        server.authority = f"{host}:{server.server_port}"
+        server.devices = devices
+        server.auth = BrowserAuth(devices.path, server.authority)
+        server.relay = Relay(LanMailbox(str(state / "mailbox.sqlite3")))
+        server.typing = Typing(server.relay.store)
+        server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+    except BaseException:
+        server.server_close()
+        raise
     return server, ca
 
 
@@ -372,6 +417,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", type=Path, default=DEFAULT_STATE)
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("reset-groups", help="dissolve every group in the stopped LAN mailbox")
     invite = commands.add_parser("invite")
     invite.add_argument("username")
     invite.add_argument("--choose-password", action="store_true", help="prompt for your own device password")
@@ -380,6 +426,17 @@ def main():
         command.add_argument("--host", required=True, type=ipaddress.IPv4Address)
         command.add_argument("--port", type=int, default=8443)
     args = parser.parse_args()
+    if args.command == "reset-groups":
+        mailbox = args.state / "mailbox.sqlite3"
+        if not mailbox.is_file():
+            parser.error("No existing LAN mailbox at " + str(mailbox))
+        try:
+            uri = mailbox.resolve().as_uri() + "?mode=rw"
+            with closing(lock_host_state(args.state, exclusive=True)), closing(sqlite3.connect(uri, uri=True)) as db:
+                print(json.dumps(reset_groups(db)))
+        except (ValueError, sqlite3.Error) as error:
+            parser.error(str(error))
+        return
     if args.command == "invite":
         chosen = getpass.getpass("Device password: ") if args.choose_password else None
         try:
