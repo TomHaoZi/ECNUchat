@@ -3,7 +3,9 @@
 import argparse
 import base64
 import binascii
+import getpass
 import hashlib
+import hmac
 import ipaddress
 import json
 import mimetypes
@@ -31,15 +33,37 @@ class Devices:
         self.path = state / "access.sqlite3"
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS logins (digest BLOB PRIMARY KEY, user TEXT, device TEXT UNIQUE)")
+            db.execute("CREATE TABLE IF NOT EXISTS chosen_logins (user TEXT NOT NULL, device TEXT PRIMARY KEY, "
+                       "salt BLOB NOT NULL, verifier BLOB NOT NULL)")
 
-    def issue(self, user):
+    @staticmethod
+    def _chosen_device(db, user, password):
+        for device, salt, verifier in db.execute("SELECT device,salt,verifier FROM chosen_logins WHERE user=?", (user,)):
+            candidate = hashlib.scrypt(password.encode(), salt=salt, n=16384, r=8, p=1)
+            if hmac.compare_digest(candidate, verifier):
+                return user, device
+        return None
+
+    def issue(self, user, password=None):
         if not USERNAME_RE.fullmatch(user):
             raise ValueError("Use 3-20 letters, digits or underscores for the username")
-        password = secrets.token_urlsafe(18)
         device = "dev-" + secrets.token_hex(8)
         with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("INSERT INTO logins VALUES (?,?,?)",
-                       (hashlib.sha256(password.encode()).digest(), user, device))
+            if password is None:
+                password = secrets.token_urlsafe(18)
+                db.execute("INSERT INTO logins VALUES (?,?,?)",
+                           (hashlib.sha256(password.encode()).digest(), user, device))
+            else:
+                if not password or not password.isprintable():
+                    raise ValueError("Enter a nonempty password without control characters")
+                db.execute("BEGIN IMMEDIATE")
+                legacy = db.execute("SELECT 1 FROM logins WHERE user=? AND digest=?",
+                                    (user, hashlib.sha256(password.encode()).digest())).fetchone()
+                if legacy or self._chosen_device(db, user, password):
+                    raise ValueError("That username and password already belong to a device")
+                salt = secrets.token_bytes(16)
+                verifier = hashlib.scrypt(password.encode(), salt=salt, n=16384, r=8, p=1)
+                db.execute("INSERT INTO chosen_logins VALUES (?,?,?,?)", (user, device, salt, verifier))
         return device, password
 
     def authenticate(self, header):
@@ -47,12 +71,13 @@ class Devices:
             scheme, encoded = header.split(" ", 1)
             if scheme.lower() != "basic":
                 return None
-            user, password = base64.b64decode(encoded, validate=True).decode("ascii").split(":", 1)
+            user, password = base64.b64decode(encoded, validate=True).decode("utf-8").split(":", 1)
         except (ValueError, UnicodeError, binascii.Error):
             return None
         with closing(sqlite3.connect(self.path)) as db:
-            return db.execute("SELECT user,device FROM logins WHERE digest=? AND user=?",
-                              (hashlib.sha256(password.encode()).digest(), user)).fetchone()
+            legacy = db.execute("SELECT user,device FROM logins WHERE digest=? AND user=?",
+                                (hashlib.sha256(password.encode()).digest(), user)).fetchone()
+            return legacy or self._chosen_device(db, user, password)
 
 
 class LanHandler(BaseHTTPRequestHandler):
@@ -67,7 +92,7 @@ class LanHandler(BaseHTTPRequestHandler):
             data = json.dumps(data).encode()
         self.send_response(status)
         if challenge:
-            self.send_header("WWW-Authenticate", 'Basic realm="ECNUchat LAN"')
+            self.send_header("WWW-Authenticate", 'Basic realm="ECNUchat LAN", charset="UTF-8"')
         self.send_header("Content-Type", mime)
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -189,15 +214,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", type=Path, default=DEFAULT_STATE)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("invite").add_argument("username")
+    invite = commands.add_parser("invite")
+    invite.add_argument("username")
+    invite.add_argument("--choose-password", action="store_true", help="prompt for your own device password")
     for name in ("serve", "stop"):
         command = commands.add_parser(name)
         command.add_argument("--host", required=True, type=ipaddress.IPv4Address)
         command.add_argument("--port", type=int, default=8443)
     args = parser.parse_args()
     if args.command == "invite":
-        device, password = Devices(args.state).issue(args.username)
-        print(f"Username: {args.username}\nDevice: {device}\nPassword: {password}")
+        chosen = getpass.getpass("Device password: ") if args.choose_password else None
+        try:
+            device, password = Devices(args.state).issue(args.username, chosen)
+        except ValueError as e:
+            parser.error(str(e))
+        print(f"Username: {args.username}\nDevice: {device}")
+        if chosen is None:
+            print(f"Password: {password}")
         return
     host = str(args.host)
     stop_file = args.state / host / f"stop-{args.port}"

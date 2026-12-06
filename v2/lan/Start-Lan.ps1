@@ -2,6 +2,7 @@ param(
     [string] $Address,
     [ValidateRange(1, 65535)] [int] $Port = 8443,
     [string] $Invite,
+    [switch] $ChoosePassword,
     [switch] $StopServer
 )
 $ErrorActionPreference = 'Stop'
@@ -13,7 +14,8 @@ if (!(Test-Path -LiteralPath $python)) {
 Push-Location $repo
 try {
     if ($Invite) {
-        & $python -m v2.lan.host invite $Invite
+        $inviteOptions = if ($ChoosePassword) { @('--choose-password') } else { @() }
+        & $python -m v2.lan.host invite $Invite @inviteOptions
     } else {
         if (!$Address) {
             $candidates = @(Get-NetIPConfiguration | Where-Object {

@@ -58,6 +58,22 @@ def test_authenticated_mailboxes(lan):
             assert client.getresponse().status == 403
 
 
+def test_chosen_device_password(lan):
+    server, _ = lan
+    devices = server.devices
+    def auth(user, secret):
+        token = base64.b64encode(f"{user}:{secret}".encode()).decode()
+        return devices.authenticate("Basic " + token)
+    first, _ = devices.issue("alice", "宿舍聊天12")
+    second, _ = devices.issue("bobby", "宿舍聊天12")
+    assert first != second
+    assert auth("alice", "宿舍聊天12") == ("alice", first)
+    assert auth("bobby", "宿舍聊天12") == ("bobby", second)
+    assert auth("alice", "wrong") is None
+    with pytest.raises(ValueError, match="already belong"):
+        devices.issue("alice", "宿舍聊天12")
+
+
 def test_hybrid_chat_on_lan(lan):
     pw = pytest.importorskip("playwright.sync_api")
     from v2.tests.test_voice_browser import find_browser
@@ -69,8 +85,8 @@ def test_hybrid_chat_on_lan(lan):
     with pw.sync_playwright() as p:
         browser = p.chromium.launch(executable_path=find_browser(), args=[
             "--no-proxy-server", "--ignore-certificate-errors-spki-list=" + pin])
-        def device(name):
-            device_id, password = server.devices.issue(name)
+        def device(name, chosen_password=None):
+            device_id, password = server.devices.issue(name, chosen_password)
             ctx = browser.new_context(http_credentials={"username": name, "password": password, "origin": url})
             page = ctx.new_page()
             # Keep the ordering of the two real inbox polls deterministic.
@@ -95,6 +111,7 @@ def test_hybrid_chat_on_lan(lan):
         def send(page, text):
             page.locator("#message-text").fill(text)
             page.locator("#send-form button").click()
+            pw.expect(page.locator("#message-text")).to_have_value("")
             pw.expect(page.locator("#messages")).to_contain_text(text)
 
         def receive(page, text):
@@ -105,7 +122,7 @@ def test_hybrid_chat_on_lan(lan):
             with closing(sqlite3.connect(ca.parent.parent / "mailbox.sqlite3")) as db:
                 return [json.loads(r[0]) for r in db.execute("SELECT data FROM envelopes WHERE device=? ORDER BY created_at",
                                                             (invite["device"],))]
-        alice, a = device("alice")
+        alice, a = device("alice", "example-test-secret")
         bob, b = device("bobby")
         add(alice, b)
         add(bob, a)
