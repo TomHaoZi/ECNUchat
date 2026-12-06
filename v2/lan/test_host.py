@@ -147,7 +147,7 @@ def test_hybrid_chat_on_lan(lan, old_one_way):
                 original_fingerprint = page.evaluate("state.profile.fingerprint")
                 page.unroute(register_path)
                 page.get_by_role("button", name="启用这台设备").click()
-            pw.expect(page.get_by_placeholder("搜索")).to_be_visible()
+            pw.expect(page.get_by_placeholder("搜索", exact=True)).to_be_visible()
             assert page.evaluate("isSecureContext && !!crypto.subtle && directoryCacheEnabled()")
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             page.get_by_role("button", name="菜单").click()
@@ -289,7 +289,7 @@ def test_hybrid_chat_on_lan(lan, old_one_way):
         receive(bob, "queued LAN secret")
         assert bob.evaluate("state.profile.fingerprint") == b["fingerprint"]
         bob.get_by_role("button", name="打开与 alice 的聊天").click()
-        pw.expect(bob.get_by_placeholder("搜索")).to_be_hidden()
+        pw.expect(bob.get_by_placeholder("搜索", exact=True)).to_be_hidden()
         pw.expect(bob.locator("#messages")).to_contain_text("queued LAN secret")
         assert bob.evaluate("document.documentElement.scrollWidth <= innerWidth")
         send(bob, "LAN reply")

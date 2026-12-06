@@ -40,6 +40,7 @@ class _Logo(QWidget):
 
 class LoginDialog(QDialog):
     connectRequested = Signal(object)
+    lanRequested = Signal()
 
     def __init__(self) -> None:
         super().__init__()
@@ -115,6 +116,9 @@ class LoginDialog(QDialog):
         self.connect_button.setFixedHeight(42)
         self.connect_button.clicked.connect(self._submit)
         card_layout.addWidget(self.connect_button)
+        self.lan_button = QPushButton("加入局域网聊天（与手机互通）")
+        self.lan_button.clicked.connect(self.lanRequested)
+        card_layout.addWidget(self.lan_button)
         self.password.returnPressed.connect(self._submit)
         self.username.returnPressed.connect(self.password.setFocus)
         row = QHBoxLayout()
@@ -148,6 +152,7 @@ class LoginDialog(QDialog):
 
     def set_busy(self, busy: bool, text: str = "") -> None:
         self.connect_button.setEnabled(not busy)
+        self.lan_button.setEnabled(not busy)
         self.progress.setVisible(busy)
         if text:
             self.status.setText(text)

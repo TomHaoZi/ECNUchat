@@ -5,58 +5,127 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ECNUchat 网页版使用说明</title>
   <style>
-    :root { color-scheme: light dark; font-family: system-ui,"Microsoft YaHei",sans-serif; }
-    body { margin:0 auto; max-width:48rem; padding:1.5rem clamp(1rem,5vw,3rem) 4rem; line-height:1.75; }
-    header { border-bottom:2px solid #418b79; padding-bottom:.8rem; }
-    h1 { font-size:clamp(1.6rem,4vw,2.3rem); } h2 { font-size:1.28rem; margin:2rem 0 .5rem; }
-    h1,p { margin:.5rem 0; } nav { display:flex; flex-wrap:wrap; gap:.4rem 1.2rem; margin-top:1rem; }
-    a { color:#087457; text-underline-offset:3px; } ul,ol { padding-left:1.55em; } li { margin:.4rem 0; }
-    dt { font-weight:650; margin-top:.8rem; } dd { margin:.2rem 0 .5rem; } code { overflow-wrap:anywhere; }
-    @media (prefers-color-scheme:dark) { a { color:#80d9b8; } }
-    @media print { nav {display:none} body {max-width:none; padding:0} h2,dt {break-after:avoid} }
+    :root { color-scheme:light; --ink:#182f37; --secondary:#40575f; --accent:#126858; --line:#b4c9c4;
+      font:16px/1.75 "Microsoft YaHei","PingFang SC","Noto Sans CJK SC",sans-serif; }
+    * { box-sizing:border-box; }
+    html { scroll-behavior:smooth; }
+    body { margin:0 auto; max-width:52rem; padding:1.6rem clamp(1rem,5vw,3rem) 4rem; color:var(--ink); background:var(--paper,#fff); }
+    header { border-top:5px solid var(--accent); padding-top:1rem; }
+    h1,h2,h3,p,dl,dd { margin:0; }
+    h1 { font-size:clamp(1.7rem,4vw,2.25rem); line-height:1.32; }
+    header p { margin-top:.55rem; color:var(--secondary); }
+    nav { display:flex; flex-wrap:wrap; gap:.3rem 1.2rem; margin:1rem 0; }
+    a { color:var(--accent); text-underline-offset:3px; }
+    h2 { font-size:1.45rem; line-height:1.4; padding-top:1.2rem; margin:1.6rem 0 1rem; border-top:1px solid var(--line); }
+    h3 { font-size:1.08rem; color:var(--accent); margin:1rem 0 .28rem; }
+    ol,ul { margin:.25rem 0 .5rem; padding-left:1.6em; }
+    li { margin:.25rem 0; }
+    dt { font-weight:700; margin:.72rem 0 .12rem; }
+    dd,p { margin-bottom:.4rem; }
+    code { overflow-wrap:anywhere; font-family:Consolas,monospace; font-size:.95em; }
+    aside { background:var(--note,#edf5f2); border-left:3px solid var(--accent); padding:.65rem .9rem; margin:.8rem 0; }
+    @media screen and (prefers-color-scheme:dark) {
+      :root { color-scheme:dark; --paper:#17212b; --ink:#edf2f4; --secondary:#c2d2d6; --accent:#8cdbc5; --line:#4b666b; --note:#213837; }
+    }
+    @page { size:A4; margin:17mm 19mm 19mm; }
+    @media print {
+      :root { font-size:11pt; line-height:1.62; print-color-adjust:exact; -webkit-print-color-adjust:exact; }
+      body { max-width:none; padding:0; }
+      header { border-width:3pt; padding-top:7pt; }
+      h1 { font-size:24pt; } header p { margin-top:5pt; }
+      nav { display:none; } .chapter + .chapter { break-before:page; }
+      h2 { font-size:19pt; border-top:3pt solid var(--accent); margin:0 0 9pt; padding:8pt 0 0; }
+      .chapter:first-child h2 { border-top:1pt solid var(--line); margin-top:12pt; }
+      h3 { font-size:13pt; margin:11pt 0 3pt; } dt { margin-top:7pt; }
+      li { margin:3pt 0; } aside { padding:6pt 9pt; margin:8pt 0; }
+      h2,h3,dt { break-after:avoid; } p,dd,li { orphans:2; widows:2; }
+    }
   </style>
 </head>
 <body>
   <header>
-    <h1>ECNUchat 网页版使用说明</h1>
-    <p>适用于连接同一 Wi-Fi 或手机热点的局域网版本。第一次使用时，两个人各自在自己的设备上登录，再用一次性邀请码互加好友。</p>
-    <nav aria-label="说明目录"><a href="#login">连接与登录</a><a href="#pair">加好友</a><a href="#chat">聊天和通话</a><a href="#file">收发文件</a><a href="#sync">同步范围</a><a href="#faq">排查问题</a></nav>
+    <h1>ECNUchat 局域网聊天使用说明</h1>
+    <p>电脑桌面窗口和手机浏览器可以连接同一台局域网主机。第一次使用，请准备主机地址、主机 CA 证书，以及另一台可供核对指纹的设备。</p>
+    <nav aria-label="说明目录"><a href="#login">连接和加好友</a><a href="#chat">私聊和群聊</a><a href="#file">文件和私密媒体</a><a href="#social">联系人与朋友圈</a><a href="#faq">排查问题</a></nav>
   </header>
   <main>
-    <section id="login"><h2>连接与登录</h2><ol>
-      <li>两台设备连到同一个网络，主机保持开机并运行聊天服务。用浏览器打开主机给出的完整 HTTPS 地址，例如 <code>https://192.168.0.105:8443/</code>。换网络后，以主机实际显示的地址为准。</li>
-      <li>首次访问若看到证书警告，向主机持有人取得 <code>ECNUchat-LAN.cer</code>、当面核对证书指纹，并在设备上安装和信任该证书，再打开网页。</li>
-      <li>新用户点 <strong>注册账号</strong>。用户名为 3–20 位字母、数字或下划线，密码为 6–128 个字符。填好确认密码后点 <strong>注册并登录</strong>。这是聊天账号的密码，与 Wi-Fi 密码分开设置。</li>
-      <li>以后用同一浏览器、同一地址点 <strong>登录</strong>。本机身份密钥和聊天记录保存在该浏览器里。换浏览器或换地址后看不到原来的记录。清除原站点数据会删除这份本机身份和历史。</li>
-    </ol></section>
-    <section id="pair"><h2>两个人第一次加好友</h2><ol>
-      <li>双方先登录。接收邀请的人打开 <strong>菜单 → 设置 → 本机身份指纹</strong>。</li>
-      <li>邀请方点<strong>会话列表右上角的 ＋</strong>，输入对方用户名，点 <strong>查找设备</strong>。选中要邀请的设备，当面核对指纹后点 <strong>生成邀请码 → 复制邀请码</strong>。</li>
-      <li>对方在自己的列表右上角点 ＋，将代码粘贴到 <strong>对方的邀请码</strong>，点 <strong>添加好友</strong>。一次兑换即可互加。邀请码为 22 个字符，10 分钟有效，绑定指定设备。</li>
-    </ol><p>同一好友有多个设备时，每台要收消息的设备都要完成核验。聊天标题下显示已核验设备数，右上角 <strong>更多</strong> 可以查看各设备指纹。</p></section>
-    <section id="chat"><h2>发文字、发语音和打电话</h2><dl>
-      <dt>文字和表情</dt><dd>打开好友会话，在底部输入内容后点 <strong>发送</strong>。电脑上 Enter 发送，Shift+Enter 换行。笑脸按钮打开表情。</dd>
-      <dt>语音消息</dt><dd>点输入框左侧麦克风切换到 <strong>按住说话</strong>。允许麦克风后，按住录音，松开发送。想取消就向上滑到出现「松开取消」再松手。每条最长 60 秒。点语音气泡播放，再点可暂停。点键盘图标切回文字。</dd>
-      <dt>实时语音通话</dt><dd>双方保持聊天页打开。点<strong>输入栏右侧的 ＋ → 语音通话</strong>。对方只有一台已核验设备时直接呼叫，有多台时选一台再点 <strong>呼叫</strong>。接收方点 <strong>接听</strong> 并允许麦克风。接通后可以静音、挂断。可从会话右上角 <strong>更多 → 语音通话</strong> 再次打开通话界面。</dd>
-    </dl></section>
-    <section id="file"><h2>收发和保存文件</h2><ol>
-      <li>点 <strong>输入栏右侧的 ＋ → 文件</strong>，选择要发的文件。单个上限 <strong>256 MiB</strong>。文件和语音在发送设备上加密，好友可以稍后上线接收。</li>
-      <li>若上传中断，用原浏览器回到该会话，点 <strong>继续发送</strong>。已经上传的分片会跳过。也可点 <strong>取消发送</strong> 丢弃这份本机草稿。</li>
-      <li>收到文件后点卡片上的 <strong>保存文件</strong>，按浏览器提示选位置或查看下载列表。也可从 <strong>菜单 → 文件</strong> 找到这台设备收发过的文件。保存时需要能连到主机。</li>
-    </ol></section>
-    <section id="sync"><h2>哪些内容会同步</h2><ul>
-      <li><strong>好友离线。</strong>主机在线时会暂存发往该设备的密文。双方用更新后的网页，接收端保存消息后才确认领取。发送方看到文字气泡表示消息已提交给主机。界面没有对方已读回执。</li>
-      <li><strong>同一好友的多台设备。</strong>新消息分别投递到已核验设备。新增设备须单独配对。它从核验后的新消息开始接收，旧聊天记录保留在原设备。</li>
-      <li><strong>同一账号换设备。</strong>请主机持有人给新设备签发独立凭据，再让好友核验新指纹。各设备保留各自的好友、文件索引和收发历史。当前版本没有跨设备历史备份，也不会自动把你在手机发出的消息复制到自己的电脑。</li>
-      <li><strong>同一浏览器打开多个标签页。</strong>支持 Web Locks 的浏览器会协调同一设备的收发和本机记录。旧浏览器若缺少这个功能，请只开一个聊天标签页。接听和挂断请在显示通话的标签页操作。</li>
-    </ul></section>
-    <section id="faq"><h2>遇到问题时</h2><dl>
-      <dt>能登录，好友或消息还没出现？</dt><dd>确认双方都已刷新到新版，打开的是同一主机，且聊天标题下有已核验设备。页面通常每 5 秒收取一次，也可以点 <strong>菜单 → 设置 → 收取消息</strong>。请保留浏览器站点数据。</dd>
-      <dt>刚点发送就断网，文字要再发一次吗？</dt><dd>如果看到「发送未确认」，重连后可在 7 天内用原浏览器向同一好友重发相同文字。即使刷新过，已经收到的设备也只会收到一份。好友有多台设备时，出现气泡可能只表示其中一台已提交，仍可按失败提示重试。</dd>
-      <dt>能看到来电，点接听却连不上？</dt><dd>如果提示麦克风权限未获允许，检查系统给浏览器的权限和浏览器给本站的权限。如果停在「正在连接」，让双方都保持页面在前台。宿舍 Wi-Fi 开启设备隔离时，可让双方和主机连同一个热点再试。</dd>
-      <dt>收到邀请码却提示不能兑换？</dt><dd>核对用户名、设备和指纹。代码过期、已经使用或选错接收设备时，请邀请方选对设备并重新生成。</dd>
-      <dt>浏览器提示存储空间不足？</dt><dd>先释放设备上的其他空间，再打开原聊天页重试。清除本站数据会一并移除设备密钥、历史和未发完的草稿。</dd>
-    </dl></section>
+    <section class="chapter" id="login">
+      <h2>连接主机，核验好友</h2>
+      <h3>选好入口和地址</h3>
+      <p>主机保持开机并运行聊天服务。电脑和手机连接同一个 Wi-Fi 或热点。两端都填写主机给出的完整 HTTPS 地址，例如 <code>https://192.168.0.105:8443/</code>。网络变化后，以主机实际显示的地址为准。</p>
+      <ul>
+        <li><strong>手机或电脑浏览器。</strong>与主机持有人核对 <code>ECNUchat-LAN.cer</code> 的指纹，按设备要求安装并信任该 CA，再打开地址。</li>
+        <li><strong>桌面客户端。</strong>从原桌面登录窗口点 <strong>加入局域网聊天（与手机互通）</strong>，输入主机地址。系统已信任 CA 时，证书栏可留空。需要指定 CA 时点 <strong>选择证书</strong>，选中已核对的证书后点 <strong>进入聊天</strong>。</li>
+      </ul>
+      <aside>原桌面聊天和局域网聊天使用独立的数据目录。原桌面的账号、好友、消息和文件历史保留在原入口。首次进入局域网，需要建立本机的局域网身份。</aside>
+      <h3>注册与登录</h3>
+      <p>新用户点 <strong>注册账号</strong>，填写 3–20 位字母、数字或下划线组成的用户名，以及 6–128 个字符的密码，确认后点 <strong>注册并登录</strong>。已有局域网设备凭据可直接登录。以后使用同一入口和同一地址，保留站点数据，以便读取本机密钥和历史。</p>
+      <h3 id="pair">用邀请码互加好友</h3>
+      <ol>
+        <li>双方登录后，被邀请方打开 <strong>菜单 → 设置 → 本机身份指纹</strong>，让邀请方核对。</li>
+        <li>邀请方点会话列表右上角的 <strong>＋</strong>，输入对方用户名，点 <strong>查找设备</strong>。选对设备、核对指纹，点 <strong>生成邀请码 → 复制邀请码</strong>。</li>
+        <li>被邀请方在自己的列表点 <strong>＋</strong>，把代码粘贴到 <strong>对方的邀请码</strong>，点 <strong>添加好友</strong>。22 位邀请码绑定指定设备，10 分钟内可兑换一次。</li>
+      </ol>
+      <p>同一好友有多台设备时，分别核验需要收消息的设备。会话标题下方显示已核验设备数，右上角 <strong>更多</strong> 可查看指纹。</p>
+    </section>
+    <section class="chapter" id="chat">
+      <h2>私聊、群聊和通话</h2>
+      <h3>与同一联系人分开聊天</h3>
+      <p>从会话列表直接进入已有私聊。要为另一件事单独开一个聊天，点 <strong>菜单 → 新建单聊</strong>，选择已配对的联系人，可填写聊天名称，选择 <strong>普通</strong> 或 <strong>私密</strong>，再点 <strong>创建单聊</strong>。双方会看到新的会话，它有自己的记录和私密等级。如果提示「创建通知待发送」，重连后点 <strong>重新通知</strong>。</p>
+      <h3>在会话中发送</h3>
+      <dl>
+        <dt>文字与表情</dt><dd>打开会话，在底部输入文字后点 <strong>发送</strong>。电脑版用 Enter 发送，Shift+Enter 换行。点笑脸可选择表情。</dd>
+        <dt>引用、复制或删除一条消息</dt><dd>电脑右键点消息气泡，手机长按气泡，选择 <strong>回复</strong> 或 <strong>复制</strong>。要清理自己的记录，点 <strong>从本机删除 → 确认删除本机记录</strong>。对方设备上的副本仍可阅读。</dd>
+        <dt>语音消息</dt><dd>点输入框左侧的麦克风，允许使用麦克风。按住 <strong>按住说话</strong> 录音，松开发送。要取消，上滑到出现「松开取消」后松手。每条最长 60 秒。点语音气泡播放或暂停，点键盘图标切回文字。</dd>
+        <dt>一对一实时语音</dt><dd>双方保持聊天页打开。点输入栏 <strong>＋ → 语音通话</strong>。对方只有一台已核验设备时会直接呼叫，有多台时先选设备再点 <strong>呼叫</strong>。对方点 <strong>接听</strong> 并允许麦克风。通话中可静音、挂断。</dd>
+      </dl>
+      <h3>建群和邀请成员</h3>
+      <ol>
+        <li>打开 <strong>菜单 → 新建群聊</strong>，也可在会话列表右上角 <strong>＋</strong> 中点 <strong>新建群聊</strong>。从已配对联系人中勾选成员，填写群名或使用默认名称，点 <strong>完成</strong>。</li>
+        <li>群最多 <strong>8 人，含自己</strong>。要让所有人都能发言，请让每对成员之间至少各有一台已配对的设备。进入 <strong>更多 → 群成员</strong> 检查带「待配对」的名字。</li>
+        <li>已有成员可在群聊 <strong>更多 → 邀请成员</strong> 中每次增加一人。列表出现「待核验群邀请」时，先按提示配对签名设备，再收取消息。</li>
+      </ol>
+      <p>在群里可发送文字、语音消息和文件。新成员从加入后收到的消息开始阅读。实时语音通话请打开与对方的一对一会话。</p>
+      <h3>查找聊天与管理会话</h3>
+      <p>会话列表顶部可搜索用户名、昵称或聊天名称。在会话右上角点 <strong>更多 → 查找聊天记录</strong>，输入关键词搜索本机保存的该会话消息。<strong>置顶会话</strong> 将会话放到列表前部，<strong>静音</strong> 隐藏该会话的未读数。打开会话可清除本机未读标记。</p>
+      <p>主题在 <strong>菜单 → 设置</strong> 中切换，可选夜间、微信或日间。</p>
+    </section>
+    <section class="chapter" id="file">
+      <h2>发送文件，查看私密媒体</h2>
+      <h3>确认发送与断点续传</h3>
+      <ol>
+        <li>在目标会话点 <strong>输入栏右侧 ＋ → 文件</strong>。也可以把一个文件拖入聊天区，或粘贴剪贴板里的图片。单个文件最大 <strong>256 MiB</strong>。</li>
+        <li>待发送栏会显示接收方、文件名和大小，可添加说明。点 <strong>发送文件</strong> 才开始发送。点 <strong>取消</strong> 或离开会话，都会撤掉尚未确认的文件。</li>
+        <li>上传中断后点 <strong>继续发送</strong>，从已上传的分片之后继续。普通附件可在原设备、原入口重新打开后续传。私密图片、视频和语音的未发完草稿仅留在当前页面，关闭或刷新后需要重新选择或录制。</li>
+      </ol>
+      <h3>预览、保存和文件索引</h3>
+      <p>在普通会话中，屏幕内 32 MiB 及以下的兼容图片、视频可自动预览。点 <strong>查看图片</strong> 或 <strong>查看视频</strong> 可打开完整内容，视频用播放器控制。较大媒体需点开后读取。预览需要浏览器支持相应格式。</p>
+      <p>点 <strong>保存文件</strong> 后按当前浏览器或桌面窗口提示选择位置。<strong>菜单 → 文件</strong> 按时间列出本机收发过的文件，并显示方向、会话、文件名和大小。读取附件时需要能连到主机。</p>
+      <h3>调整聊天私密等级</h3>
+      <p>在会话 <strong>更多 → 聊天私密等级</strong> 中选 <strong>普通</strong> 或 <strong>私密</strong>，然后点 <strong>保存私密等级</strong>。两种等级都对聊天内容使用端到端加密。</p>
+      <aside>私密会话的列表摘要显示「私密会话」。私密图片和视频需要点开才能临时查看，聊天和文件列表都隐藏保存入口。关闭查看窗口会释放预览。把会话调回普通后，已受保护的历史媒体继续按私密规则显示。</aside>
+      <h3 id="sync">换设备或离线时</h3>
+      <p>主机可暂存发往已核验设备的密文，好友稍后上线可收取。发送气泡表示已提交投递，界面暂未提供已读回执。要用同一账号新增设备，请主机持有人签发独立的设备凭据，并请好友核验新指纹。</p>
+      <p>各设备分别保留本机的聊天记录、文件索引和身份密钥。自己在手机上发出的消息仅保存在该手机和已投递的对方设备。换浏览器、桌面入口或主机地址会使用另一份本地资料。清除站点数据会移除原设备的密钥、历史和普通发送草稿。</p>
+      <p>同一浏览器可用 Web Locks 协调多个聊天标签页。较旧的浏览器可只打开一个聊天页，接听或挂断请在显示通话的页面操作。</p>
+    </section>
+    <section class="chapter" id="social">
+      <h2>联系人、朋友圈与常见问题</h2>
+      <h3>发现联系人与管理资料</h3>
+      <p>打开 <strong>菜单 → 联系人 → 新的朋友与黑名单</strong>，按用户名或昵称搜索，点 <strong>发送申请</strong>，可填写验证消息。接收方选择 <strong>同意</strong> 或 <strong>拒绝</strong>。同意后，点 <strong>核验设备</strong>，双方仍需凭指纹和邀请码完成配对。发送方可在这里取消申请或再次申请。</p>
+      <p>在 <strong>菜单 → 设置 → 个人资料与隐私</strong> 修改昵称、简介和头像，点 <strong>保存资料</strong>。可单独设置好友申请是否需要同意、能否被搜索、是否对好友显示在线，以及朋友圈对好友可见的时间范围，修改后点 <strong>保存隐私</strong>。</p>
+      <p>私聊 <strong>更多 → 拉黑联系人</strong> 会解除双方配对，清理双方之间仍在主机队列中的消息，停止新的相互投递，也影响同群内两人之间的投递。在 <strong>新的朋友与黑名单 → 取消拉黑</strong> 后，重新配对即可恢复联系。已保存在本机的记录保留。</p>
+      <h3>发布朋友圈</h3>
+      <p><strong>菜单 → 朋友圈</strong> 可以发布文字、一张图片或图文。每条可选 <strong>好友可见</strong> 或 <strong>仅自己可见</strong>。已配对好友可以在允许的范围内查看、点赞和评论。自己发布的内容可点 <strong>删除动态</strong>。</p>
+      <aside>局域网主机保存并可读取个人资料、申请验证消息、朋友圈文字和图片、点赞及评论，并按可见范围展示。需要端到端加密的内容可发到私聊或群聊。</aside>
+      <h3 id="faq">遇到问题时</h3>
+      <dl>
+        <dt>好友或消息还没出现</dt><dd>确认双方使用同一台主机、设备已经核验。页面通常每 5 秒收取一次，也可点 <strong>菜单 → 设置 → 收取消息</strong>。过期或选错设备的邀请码，需要重新生成。</dd>
+        <dt>发送文字时断网</dt><dd>出现「发送未确认」后，可在 7 天内用原入口向同一会话重发相同文字。多台设备中已收到的设备会跳过重复消息。</dd>
+        <dt>接听后连不上</dt><dd>检查系统和聊天页面的麦克风权限，保持双方页面在前台。如果 Wi-Fi 开启设备隔离，将主机和双方设备连到同一个热点再试。</dd>
+        <dt>浏览器提示存储不足</dt><dd>先释放设备上其他文件占用的空间，再回到原入口重试，以保留本站密钥和历史。</dd>
+      </dl>
+    </section>
   </main>
 </body>
 </html>

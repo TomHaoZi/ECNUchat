@@ -7,6 +7,7 @@
   <title>ECNUchat · 聊天</title>
   <link rel="icon" href="/icon-192.png">
   <link rel="stylesheet" href="/chat.css">
+  <link rel="stylesheet" href="/social.css">
 </head>
 <body>
   <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -52,11 +53,14 @@
         <div class="account"><span id="my-avatar" class="avatar"></span><strong id="my-name"></strong></div>
         <button class="menu-item" data-pane="chats"><svg><use href="#i-chat"/></svg>聊天</button>
         <button class="menu-item" data-pane="contacts"><svg><use href="#i-contacts"/></svg>联系人</button>
-        <button class="menu-item" disabled title="局域网试用版暂未提供朋友圈"><svg><use href="#i-moments"/></svg>朋友圈</button>
+        <button class="menu-item" id="new-thread"><svg><use href="#i-chat"/></svg>新建单聊</button>
+        <button class="menu-item" id="new-group"><svg><use href="#i-contacts"/></svg>新建群聊</button>
+        <button class="menu-item" id="open-moments"><svg><use href="#i-moments"/></svg>朋友圈</button>
         <button class="menu-item" id="open-files"><svg><use href="#i-box"/></svg>文件</button>
         <button class="menu-item" data-pane="settings"><svg><use href="#i-settings"/></svg>设置</button>
       </nav>
       <section id="settings" hidden>
+        <button class="menu-item" id="open-profile">个人资料与隐私</button>
         <h3>主题</h3>
         <div id="themes"><button data-theme="telegram">夜间</button><button data-theme="wechat">微信</button><button data-theme="telegram_light">日间</button></div>
         <button class="menu-item" id="fetch-inbox">收取消息</button>
@@ -64,6 +68,8 @@
         <button class="menu-item logout">退出登录</button>
         <details><summary>本机身份指纹</summary><p id="profile"></p><p>密钥保存在此浏览器中。清除网站数据会移除本机身份。</p></details>
       </section>
+      <button class="menu-item" id="open-people" hidden>新的朋友与黑名单</button>
+      <button id="group-pending" class="link" hidden></button>
       <div id="friend-list"></div>
       <div id="empty-list" class="empty">
         <svg><use href="#i-chat"/></svg><strong>还没有聊天</strong>
@@ -75,11 +81,18 @@
       <header id="chat-head" hidden>
         <button class="icon" id="back" aria-label="返回会话列表"><svg><use href="#i-back"/></svg></button>
         <span id="peer-avatar" class="avatar"></span>
-        <div class="peer-title"><strong id="peer-name"></strong><small id="fanout"></small></div>
+        <div class="peer-title"><strong id="peer-name"></strong><small id="fanout"></small><small id="typing-status" role="status" hidden></small></div>
         <button id="chat-details" class="icon" aria-label="更多" title="更多"><svg><use href="#i-more"/></svg></button>
       </header>
+      <button id="retry-thread" class="link" hidden>创建通知待发送 · 重新通知</button>
       <div id="messages" hidden></div>
+      <div id="reply-bar" hidden><span id="reply-snippet"></span><button id="cancel-reply" aria-label="取消引用">×</button></div>
       <div id="transfer" hidden><output id="transfer-text"></output><button id="resume-file" class="link" hidden>继续发送</button><button id="discard-file" class="link" hidden>取消发送</button></div>
+      <section id="pending-file" aria-label="待发送附件" hidden>
+        <div><strong id="pending-name"></strong><small id="pending-target"></small></div>
+        <input id="file-caption" type="text" aria-label="附件说明" placeholder="添加说明（可选）" autocomplete="off">
+        <div class="pending-actions"><button type="button" id="cancel-file" class="secondary">取消</button><button type="button" id="confirm-file" class="primary">发送文件</button></div>
+      </section>
       <form id="send-form" hidden>
         <button id="voice-mode" class="icon" type="button" aria-label="切换到语音" aria-pressed="false"><svg><use href="#i-mic"/></svg></button>
         <textarea id="message-text" rows="1" aria-label="消息" placeholder="输入消息…" enterkeyhint="send"></textarea>
@@ -94,6 +107,10 @@
       </form>
     </section>
   </main>
+  <dialog id="media-view" aria-labelledby="media-title">
+    <header><h2 id="media-title"></h2><button class="close" aria-label="关闭">×</button></header>
+    <div id="media-content"></div><output id="media-status" role="status"></output>
+  </dialog>
   <dialog id="pair">
     <header><h2>添加好友</h2><button class="close" aria-label="关闭">×</button></header>
     <p>给好友的一台设备生成专用邀请码。对方输入一次，双方就会互加好友。</p>
@@ -111,13 +128,54 @@
       <button type="submit" class="primary">添加好友</button>
     </form>
     <output id="pair-status" role="status"></output>
+    <button class="link" id="pair-new-group">新建群聊</button>
+  </dialog>
+  <dialog id="thread-editor" class="social-dialog">
+    <header><h2>新建单聊</h2><button class="close" aria-label="关闭">×</button></header>
+    <form id="thread-form">
+      <label>联系人<select id="thread-person" required></select></label>
+      <label>聊天名称（可选）<input id="thread-title" maxlength="64"></label>
+      <label>私密等级<select id="thread-level"><option value="low">普通</option><option value="high">私密</option></select></label>
+      <button class="primary" id="thread-submit">创建单聊</button><output id="thread-error" role="status"></output>
+    </form>
+  </dialog>
+  <dialog id="group-editor">
+    <header><h2 id="group-editor-title">新建群聊</h2><button class="close" aria-label="关闭">×</button></header>
+    <form id="group-form">
+      <label id="group-name-label" for="group-name">群名称</label><input id="group-name" maxlength="64" placeholder="使用所选成员的名字">
+      <label for="group-search">查找已配对联系人</label><input id="group-search" type="search" placeholder="搜索用户名">
+      <div id="group-candidates"></div><p id="group-count"></p>
+      <button id="group-submit" type="submit" class="primary">完成</button>
+      <output id="group-error" role="status"></output>
+    </form>
   </dialog>
   <dialog id="details">
     <header><h2>会话详情</h2><button class="close" aria-label="关闭">×</button></header>
-    <h3>设备与身份指纹</h3><div id="pins"></div>
+    <p id="peer-social-card"></p>
+    <label for="conversation-privacy">聊天私密等级</label>
+    <select id="conversation-privacy"><option value="low">普通 · 显示消息摘要和媒体预览</option><option value="high">私密 · 隐藏摘要和媒体预览</option></select>
+    <p>两种等级都使用端到端加密。私密图片和视频只能在会话中查看。</p>
+    <button id="apply-privacy" class="secondary">保存私密等级</button>
+    <button class="menu-item" id="pin-chat">置顶会话</button>
+    <button class="menu-item" id="mute-chat">静音</button>
+    <button class="menu-item" id="search-chat">查找聊天记录</button>
+    <h3 id="roster-title">设备与身份指纹</h3><div id="pins"></div>
+    <button class="secondary" id="group-add" hidden>邀请成员</button>
     <button class="secondary" id="verify-device">配对好友设备</button>
     <button class="menu-item" id="open-call">语音通话</button>
     <button class="menu-item danger" id="remove-friend">移除好友</button>
+    <button class="menu-item danger" id="block-friend">拉黑联系人</button>
+  </dialog>
+  <dialog id="message-actions">
+    <header><h2>消息操作</h2><button class="close" aria-label="关闭">×</button></header>
+    <button class="menu-item" id="message-copy">复制</button><button class="menu-item" id="message-reply">回复</button>
+    <button class="menu-item danger" id="message-delete">从本机删除</button>
+    <button class="secondary" id="confirm-local-delete" hidden>确认删除本机记录</button>
+  </dialog>
+  <dialog id="history-search">
+    <header><h2>查找聊天记录</h2><button class="close" aria-label="关闭">×</button></header>
+    <label for="history-query">当前会话的关键词</label><input id="history-query" type="search">
+    <div id="history-results"></div>
   </dialog>
   <dialog id="call">
     <header><h2>语音通话</h2><button class="close" aria-label="关闭">×</button></header>
@@ -129,11 +187,57 @@
     <button id="voice-mute" class="secondary" hidden>静音</button><audio id="voice-audio" controls playsinline hidden></audio>
   </dialog>
   <dialog id="files"><header><h2>聊天文件</h2><button class="close" aria-label="关闭">×</button></header><div id="file-list"></div><output id="files-status" role="status"></output></dialog>
+  <dialog id="social-profile" class="social-dialog">
+    <header><h2>个人资料与隐私</h2><button class="close" aria-label="关闭">×</button></header>
+    <form id="profile-editor">
+      <label>昵称<input id="social-name" maxlength="24" autocomplete="nickname"></label>
+      <label>简介<input id="social-bio" maxlength="80"></label>
+      <label>头像<select id="social-avatar"></select></label>
+      <label>上传头像<input id="avatar-photo" type="file" accept="image/jpeg,image/png,image/webp"></label>
+      <button class="primary">保存资料</button>
+    </form>
+    <form id="privacy-editor">
+      <h3>隐私</h3>
+      <label class="switch"><input id="social-approval" type="checkbox">好友申请需要我同意</label>
+      <label class="switch"><input id="social-searchable" type="checkbox">允许被搜索到</label>
+      <label class="switch"><input id="social-online" type="checkbox">对好友显示在线</label>
+      <label>朋友圈对好友可见范围<select id="social-visibility"><option value="friends">全部</option><option value="three_days">最近三天</option><option value="none">仅自己可见</option></select></label>
+      <button class="primary">保存隐私</button>
+    </form>
+    <output role="status"></output>
+  </dialog>
+  <dialog id="social-moments" class="social-dialog">
+    <header><h2>朋友圈</h2><button class="close" aria-label="关闭">×</button></header>
+    <p class="social-note">局域网主机保存并可读取动态、图片、点赞和评论，再按可见范围展示。</p>
+    <form id="moment-editor">
+      <label>这一刻的想法<textarea id="moment-body" maxlength="500" rows="3"></textarea></label>
+      <label>附加图片<input id="moment-image" type="file" accept="image/jpeg,image/png,image/webp"></label>
+      <label>可见范围<select id="moment-visibility"><option value="friends">好友可见</option><option value="private">仅自己可见</option></select></label>
+      <button class="primary">发布</button>
+    </form>
+    <output role="status"></output>
+    <button id="refresh-moments" class="link">刷新动态</button>
+    <div id="moment-feed"></div>
+  </dialog>
+  <dialog id="social-people" class="social-dialog">
+    <header><h2>新的朋友与黑名单</h2><button class="close" aria-label="关闭">×</button></header>
+    <form id="people-search"><label>搜索用户名或昵称<input id="people-query" maxlength="24" required></label>
+      <button class="secondary">搜索用户</button></form>
+    <p class="social-note">同意申请后，双方用设备指纹和专用邀请码完成配对。</p>
+    <div id="people-results"></div><div id="people-requests"></div><div id="people-blocked"></div>
+    <button id="refresh-people" class="link">刷新联系人</button><output role="status"></output>
+  </dialog>
   <output id="status" role="status"></output>
+  <script src="/social.js"></script>
+  <script src="/threads.js"></script>
   <script src="/vendor/nacl-fast.min.js"></script>
   <script src="/vendor/mlkem/mlkem-bundle.js"></script>
   <script src="/crypto.js"></script><script src="/crypto-pq.js"></script>
   <script src="/voice-signalling.js"></script><script src="/voice.js"></script>
+  <script src="/privacy.js"></script>
+  <script src="/message-actions.js"></script>
+  <script src="/groups.js"></script>
+  <script src="/typing.js"></script>
   <script src="/directory.js"></script><script src="/media.js"></script><script src="/chat.js"></script><script src="/composer.js"></script><script src="/pairing.js"></script><script src="/delivery.js"></script><script src="/app.js"></script>
 </body>
 </html>

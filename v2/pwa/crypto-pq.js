@@ -475,10 +475,10 @@
       _consumedPqOpkPub: res.consumedPqOpkPub, _pqOpkConsumed: null
     };
   }
-  async function hybridSessionEncrypt(session, plaintext, kind = 'chat', context) {
+  async function hybridSessionEncrypt(session, plaintext, kind = 'chat', context, privacy, thread) {
     if (session.mode !== 'hybrid') throw new Error('hybridSessionEncrypt requires a hybrid session (mode flag)');
     if (context && !validContext(session, context)) throw new Error('Invalid device addresses for hybrid session');
-    var inner = C.buildInnerMessage(plaintext, kind);
+    var inner = C.buildInnerMessage(plaintext, kind, privacy, thread);
     // Encryption changes only scalar/byte fields, never the collections.
     var st = Object.assign({}, session._state);
     if (!st.cks) {
@@ -639,7 +639,7 @@
       dh_pub: payload.dh_pub, pq_ref: ref, ciphertext: b64(proof) };
   }
 
-  async function hybridSessionDecrypt(session, payload, context) {
+  async function hybridSessionDecrypt(session, payload, context, supportsPrivacy = false) {
     session.pqReceipt = null;
     if (session.mode !== 'hybrid') throw new Error('hybridSessionDecrypt requires a hybrid session (mode flag)');
     if (context && (!validContext(session, context)
@@ -667,7 +667,7 @@
       if (b64(pqCt) !== payload.pq_ct) throw new Error('Noncanonical PQ encapsulation');
     }
     var raw = await hybridDecryptOn(candidate, session, payload, dhPub, pqCt, context);
-    var inner = C.parseInnerMessage(raw, payload);
+    var inner = C.parseInnerMessage(raw, payload, supportsPrivacy);
     var receipt = null;
     if (pqCt) {
       receipt = await checkFullFrame(candidate, session, payload, context, inner.pq_offer_v1, pqCt, cached, newDh);
@@ -677,6 +677,8 @@
     prunePqReceive(candidate);
     commitHybridState(session._state, candidate);
     session.pqReceipt = receipt;
+    session.receivedPrivacy = inner.privacy;
+    session.receivedThread = inner.v === 2 && inner.thread ? {tid:inner.thread,title:inner.thread_title} : null;
     if (candidate._receiverInit) {
       session._pendingSk = null;
       if (session._consumedOpkPub) session._opkConsumed = session._consumedOpkPub;

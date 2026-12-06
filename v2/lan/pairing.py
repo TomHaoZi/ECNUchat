@@ -9,12 +9,15 @@ from datetime import datetime, timezone
 
 from v2.relay.relay import ApiError, SQLiteStore
 from v2.lan.attachments import Attachments
+from v2.lan.social import Social
+from v2.lan.group_heads import GroupHeads
 
 
 class LanMailbox(SQLiteStore):
     def __init__(self, path):
         super().__init__(path)
         self.attachments = Attachments(self)
+        self.group_heads = GroupHeads(self)
         with self._lock, self.conn:
             self.conn.executescript("""
                 CREATE TABLE IF NOT EXISTS pair_invites (
@@ -26,9 +29,16 @@ class LanMailbox(SQLiteStore):
                 CREATE TABLE IF NOT EXISTS accepted_text (id TEXT PRIMARY KEY, expires INTEGER NOT NULL);
                 CREATE INDEX IF NOT EXISTS accepted_expiry ON accepted_text(expires);
             """)
+        self.social = Social(self)
 
     def enqueue(self, envelope):
-        if envelope["envelope_id"].startswith("t-") and envelope.get("kind") == "chat":
+        with self._lock:
+            recipient = envelope["recipient_username"] + ":" + envelope["recipient_device"]
+            self.social.require_delivery(envelope["sender"], recipient)
+            return self._enqueue_allowed(envelope)
+
+    def _enqueue_allowed(self, envelope):
+        if envelope["envelope_id"].startswith("t-") and envelope.get("kind") in ("chat", "group_meta", "thread_init") and "attachment_id" not in envelope:
             with self._lock, self.conn:
                 now = int(time.time())
                 self.conn.execute("DELETE FROM accepted_text WHERE expires<=?", (now,))
@@ -39,7 +49,7 @@ class LanMailbox(SQLiteStore):
             return
         if "attachment_id" not in envelope:
             return super().enqueue(envelope)
-        if envelope.get("kind") != "file":
+        if envelope.get("kind") not in ("file", "group_meta"):
             raise ApiError(400, "INVALID_FILE", "Expected a file envelope")
         with self._lock, self.conn:
             if self.attachments.grant(envelope["attachment_id"], envelope["sender"], envelope["recipient"]):
@@ -72,6 +82,7 @@ class LanMailbox(SQLiteStore):
                 target = body.get("target")
                 if not isinstance(target, str) or target.count(":") != 1 or target == address:
                     raise ApiError(400, "INVALID_TARGET", "Choose a different registered device")
+                self.social.require_directory(identity, target.split(":")[0])
                 target_key = self._card(tuple(target.split(":")), "")["fingerprint"]
                 if body.get("targetKey") != target_key:
                     raise ApiError(409, "TARGET_CHANGED", "Recheck the intended device")
@@ -123,6 +134,10 @@ class LanMailbox(SQLiteStore):
                                   (address, other, row["seq"]))
                 self.conn.execute("UPDATE pair_invites SET guest_ack=1 WHERE guest=? AND owner=? AND guest_ack=0 AND rowid<=?",
                                   (address, other, row["seq"]))
+                if self.conn.execute("SELECT 1 FROM pair_invites WHERE owner_ack=1 AND guest_ack=1 AND "
+                                     "((owner=? AND guest=?) OR (owner=? AND guest=?))",
+                                     (address,other,other,address)).fetchone():
+                    self.social.paired(address,other)
                 return {"ok": True}
             raise ApiError(400, "INVALID_INVITE", "Unknown pairing operation")
 

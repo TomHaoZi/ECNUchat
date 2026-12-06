@@ -17,6 +17,8 @@ function cachedDirectory(friend) {
   return state.profile && friend.directory?.scope === directoryScope() ? friend.directory : null;
 }
 function routableDevices(friend) {
+  if (lanProfile && friend?.tid) friend = lanThreads.contact(friend);
+  if (lanProfile && friend?.group) return lanGroups.devices(friend);
   if (!friend || (state.mode === 'relay' && directoryCacheEnabled() && !cachedDirectory(friend))) return [];
   return friend.devices || [];
 }
@@ -92,6 +94,11 @@ async function readFriendDirectory(friend, invite) {
 // Only a definitive version conflict, which the relay guarantees was not
 // enqueued, may retry. Track accepted recipients throughout a fan-out.
 async function sendWithDirectory(friend, text, kind, target, delivered, draft) {
+  const conversation = friend;
+  if (lanProfile && friend?.tid) {
+    friend = lanThreads.contact(conversation);
+    if (!friend) throw Error('请重新配对联系人');
+  }
   let directory = cachedDirectory(friend);
   if (!directory || !friend.devices?.length) directory = await readFriendDirectory(friend);
   const sent = new Set(draft ? state.messages.filter(m => m.dir === 'out' && m.localMessageId === draft.id).map(m => m.to_device) : []);
@@ -101,7 +108,7 @@ async function sendWithDirectory(friend, text, kind, target, delivered, draft) {
     try {
       for (const entry of eligible) {
         if (sent.has(entry.device)) continue;
-        const guard = {friend, directory, entry, draft};
+        const guard = {friend, directory, entry, draft, conversation};
         const tag = await sendToDevice(friend.username, entry.device, text, kind, guard);
         sent.add(entry.device);
         if (delivered) delivered(entry.device, tag);

@@ -14,22 +14,27 @@ const lanDelivery = (() => {
         saved.profile.fingerprint !== state.profile?.fingerprint) throw Error('本机身份已变化，请刷新页面');
     // Async directory and upload callbacks hold contact references. Keep the
     // objects for contacts still present, but replace their entire contents.
-    saved.friends = (saved.friends || []).map(item => {
-      const old = state.friends.find(f => f.username === item.username);
-      if (!old) return item;
-      for (const key of Object.keys(old)) delete old[key];
-      return Object.assign(old,item);
-    });
+    for (const list of ['friends','groups','threads']) {
+      saved[list] = (saved[list] || []).map(item => {
+        const old = state[list]?.find(f => f.username === item.username);
+        if (!old) return item;
+        for (const key of Object.keys(old)) delete old[key];
+        return Object.assign(old,item);
+      });
+    }
+    const previousSettings = state.conversationSettings;
     state = saved;
     remember(raw);
+    lanPrivacy.reconcile(previousSettings,saved.conversationSettings);
   }
   function write(run) { return lock('state', () => { synchronize(); return run(); }); }
   function textDraft(peer,text) {
     const now = Date.now();
     state.pendingTexts = (state.pendingTexts || []).filter(d => now-d.created < 7*86400000);
-    let draft = state.pendingTexts.find(d => d.peer === peer && d.text === text);
+    const privacy = lanPrivacy.level(peer);
+    let draft = state.pendingTexts.find(d => d.peer === peer && d.text === text && (d.privacy || 'low') === privacy);
     if (!draft) {
-      draft = {peer,text,id:crypto.randomUUID(),created:now,wire:{}};
+      draft = {peer,text,privacy,id:crypto.randomUUID(),created:now,wire:{}};
       state.pendingTexts.push(draft);
     }
     return draft;
@@ -42,19 +47,24 @@ const lanDelivery = (() => {
 
   function stage(env, row) {
     const ids = state.inboxAcks ||= [];
+    if (row) {
+      row.inboxId = env.envelope_id;
+      row.unread = document.hidden || row.peer !== lanChat.peer;
+    }
+    const undoPrivacy = row && lanPrivacy.stage(row);
     ids.push(env.envelope_id);
     if (row) state.messages.push(row);
-    return () => { ids.pop(); if (row) state.messages.pop(); };
+    return () => { ids.pop(); if (row) state.messages.pop(); undoPrivacy?.(); };
   }
   function record(env, row) {
     const undo = stage(env,row);
     try { persist(); } catch (e) { undo(); throw e; }
   }
-  function messageRow(env, text, tag) {
+  function messageRow(env, text, tag, privacy) {
     const file = env.kind === 'file' ? lanMedia.parse(text,env.attachment_id) : null;
     return {peer:env.sender_username, dir:'in', from_device:env.sender_device,
       to_device:state.profile.device, ts:Date.parse(env.timestamp) || Date.now(), tag,
-      text:file ? lanMedia.label(file) : text, ...(file ? {attachment:file} : {})};
+      text:file ? lanMedia.label(file) : text, privacy, ...(file ? {attachment:file} : {})};
   }
   async function consume(env) {
     let signal;
@@ -66,9 +76,27 @@ const lanDelivery = (() => {
           record(env);
           return;
         }
-        await decryptRelayEnvelope(env, (text,tag) => {
+        await decryptRelayEnvelope(env, async (text,tag,privacy,thread) => {
+          if (thread) {
+            const entry = lanThreads.receive(env,thread,privacy);
+            let undo;
+            try {
+              const row = env.kind === 'thread_init'
+                ? (entry.created ? lanThreads.systemRow(entry.thread,'对方创建了这个聊天','in',env.sender.split(':')[1],tag) : null)
+                : messageRow(env,text,tag,privacy);
+              if (row) row.peer = entry.thread.username;
+              undo = stage(env,row);
+            } catch (e) { entry.undo(); throw e; }
+            return () => { undo(); entry.undo(); };
+          }
+          if (env.kind === 'thread_init') throw Error('创建单聊缺少已认证的线程信息');
+          if (env.kind === 'group_meta') {
+            const group = await lanGroups.receive(env,text,tag);
+            const undo = stage(env,group.row);
+            return () => { undo(); group.undo?.(); };
+          }
           if (env.kind === 'call') signal = JSON.parse(text);
-          return stage(env,env.kind === 'call' ? null : messageRow(env,text,tag));
+          return stage(env,env.kind === 'call' ? null : messageRow(env,text,tag,privacy));
         });
       } catch (e) {
         if (e.storageFailure || e.transportFailure || e.name === 'QuotaExceededError' ||

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont
@@ -25,6 +26,29 @@ class AppController:
         self.worker: EngineWorker | None = None
         self.window: MainWindow | None = None
         self.login.connectRequested.connect(self.connect)
+        self.login.lanRequested.connect(self.choose_lan)
+
+    def choose_lan(self) -> None:
+        from src.gui.lan_window import choose_host
+
+        chosen = choose_host(self.login)
+        if chosen:
+            self.open_lan(*chosen)
+
+    def open_lan(self, origin: str, ca: Path | None) -> None:
+        from src.gui.lan_window import LanWindow
+
+        try:
+            window = LanWindow(origin, ca)
+        except (ValueError, OSError) as error:
+            self.login.set_error(str(error))
+            self.login.show()
+            return
+        self.lan_window = window
+        if self.geometry:
+            window.setGeometry(*self.geometry)
+        window.show()
+        self.login.hide()
 
     def show(self) -> None:
         self.login.show()
@@ -77,6 +101,8 @@ def run(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--db", default="")
     parser.add_argument("--geometry", default="")
+    parser.add_argument("--lan-url", help="直接进入宿舍局域网 HTTPS 聊天")
+    parser.add_argument("--lan-ca", type=Path, help="该局域网主机的 CA 证书")
     args, unknown = parser.parse_known_args(raw[1:])
     QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     app = QApplication([raw[0], *unknown])
@@ -91,7 +117,9 @@ def run(argv: list[str] | None = None) -> int:
     app.setStyleSheet(stylesheet("telegram"))
     controller = AppController(app, _geometry(args.geometry) if args.geometry else None)
     app._chat_controller = controller  # type: ignore[attr-defined]
-    if args.user and args.password:
+    if args.lan_url:
+        controller.open_lan(args.lan_url, args.lan_ca)
+    elif args.user and args.password:
         controller.connect(
             ConnectionConfig(
                 username=args.user.strip(),

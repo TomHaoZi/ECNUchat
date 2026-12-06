@@ -5,6 +5,8 @@ const lanMedia = (() => {
   const idPattern = /^[0-9a-f]{32}$/;
   const audioTypes = /^audio\/(?:webm|ogg|mp4)(?:;\s*codecs=["a-zA-Z0-9., -]+)?$/i;
   const running = new Set();
+  const privateDrafts = new Map();
+  const activeManifests = new Map();
   let database;
   function db() {
     if (!database) database = new Promise((resolve, reject) => {
@@ -32,12 +34,50 @@ const lanMedia = (() => {
     const m = JSON.parse(text);
     if (m?.v !== 1 || !idPattern.test(m.id) || m.id !== expected || typeof m.name !== 'string' ||
         !Number.isSafeInteger(m.size) || m.size < 0 || m.size > limit || !/^[A-Za-z0-9+/]{43}=$/.test(m.key) ||
+        (m.privacy !== undefined && !['low','high'].includes(m.privacy)) ||
+        (m.caption !== undefined && (typeof m.caption !== 'string' || new TextEncoder().encode(m.caption).length > 2000)) ||
         !['file','voice'].includes(m.type) || (m.type === 'voice' && (!audioTypes.test(m.mime) ||
           !Number.isInteger(m.duration) || m.duration < 1 || m.duration > 60 || !m.size || m.size > 4*chunk))) {
       throw Error('附件信息未通过校验');
     }
     return {v:1, id:m.id, name:nameOf(m.name), size:m.size, key:m.key, type:m.type,
-      ...(m.type === 'voice' ? {mime:m.mime, duration:m.duration} : {})};
+      ...(m.privacy ? {privacy:m.privacy} : {}), ...(m.caption ? {caption:m.caption} : {}),
+      ...(m.type === 'voice' ? {mime:m.mime, duration:m.duration} :
+        /^(image|video)\/[a-z0-9.+-]{1,64}$/i.test(m.mime) ? {mime:m.mime.toLowerCase()} : {})};
+  }
+  function mediaKind(m) {
+    if (m.type !== 'file') return '';
+    if (m.mime?.startsWith('image/') || /\.(png|apng|jpe?g|jpe|jfif|gif|webp|bmp|avif|heic|heif|tiff?|svgz?|ico)$/i.test(m.name)) return 'image';
+    if (m.mime?.startsWith('video/') || /\.(mp4|m4v|mov|webm|mkv|ogv|avi|wmv|flv|mpeg|mpg|3gp|3g2|ts|m2ts)$/i.test(m.name)) return 'video';
+    return '';
+  }
+  // This bounded signature check only chooses a decoder. Display also requires
+  // that decoder to produce a real image or video frame from verified bytes.
+  function mediaMime(data) {
+    const b = new Uint8Array(data), text = String.fromCharCode(...b.subarray(0,1024));
+    if (text.startsWith('\x89PNG\r\n\x1a\n')) return 'image/png';
+    if (b[0] === 255 && b[1] === 216 && b[2] === 255) return 'image/jpeg';
+    if (text.startsWith('GIF87a') || text.startsWith('GIF89a')) return 'image/gif';
+    if (text.startsWith('BM')) return 'image/bmp';
+    if (text.startsWith('RIFF') && text.slice(8,12) === 'WEBP') return 'image/webp';
+    if (text.startsWith('II\x2a\0') || text.startsWith('MM\0\x2a')) return 'image/tiff';
+    if (text.startsWith('\0\0\x01\0') && (b[4] || b[5])) return 'image/x-icon';
+    if (text.startsWith('8BPS')) return 'image/vnd.adobe.photoshop';
+    if (text.startsWith('\0\0\0\x0cjP  ')) return 'image/jp2';
+    if (/^(?:\xef\xbb\xbf)?\s*(?:<\?xml[^>]*>\s*)?(?:<!--[\s\S]*?-->\s*)*<svg[\s>]/i.test(text)) return 'image/svg+xml';
+    if (text.startsWith('\x1a\x45\xdf\xa3')) return 'video/webm';
+    if (text.startsWith('OggS') && text.includes('theora')) return 'video/ogg';
+    if (text.startsWith('RIFF') && text.slice(8,12) === 'AVI ') return 'video/x-msvideo';
+    if (text.startsWith('FLV\x01')) return 'video/x-flv';
+    if (text.startsWith('\0\0\x01\xba') || text.startsWith('\0\0\x01\xb3')) return 'video/mpeg';
+    if (text.slice(4,8) === 'ftyp') {
+      if (/^(avif|avis)/.test(text.slice(8))) return 'image/avif';
+      if (/^(heic|heix|hevc|mif1)/.test(text.slice(8))) return 'image/heic';
+      if (/^(M4A |M4B |M4P )/.test(text.slice(8))) return '';
+      if (text.slice(8,12) === 'qt  ') return 'video/quicktime';
+      return 'video/mp4';
+    }
+    return '';
   }
   function label(m) { return m.type === 'voice' ? '[语音] ' + m.duration + ' 秒' : '[文件] ' + m.name; }
   function sizeText(n) { return n < 1024 ? n+' B' : n < chunk ? Math.ceil(n/1024)+' KiB' : (n/chunk).toFixed(1)+' MiB'; }
@@ -47,10 +87,10 @@ const lanMedia = (() => {
     const aad = new TextEncoder().encode(JSON.stringify(['ecnu-lan-file-v1',m.id,m.size,index,count(m)]));
     return {name:'AES-GCM', iv, additionalData:aad};
   }
-  async function request(m, index, data) {
+  async function request(m, index, data, signal) {
     const headers = {'X-ECNU-Device':lanProfile.device};
     if (data) headers['Content-Type'] = 'application/octet-stream';
-    const response = await fetch('/v1/files/'+m.id+'/'+index, {method:data ? 'POST' : 'GET', headers, body:data, cache:'no-store'});
+    const response = await fetch('/v1/files/'+m.id+'/'+index, {method:data ? 'POST' : 'GET', headers, body:data, cache:'no-store',signal});
     if (response.status === 401) { location.replace('/'); throw Error('请重新登录'); }
     if (!response.ok) throw Error('文件分片传输失败（'+response.status+'）');
     if (data) return null;
@@ -58,19 +98,47 @@ const lanMedia = (() => {
     if (Number(response.headers.get('Content-Length')) !== expected) throw Error('附件分片长度不符');
     return response.arrayBuffer();
   }
-  async function stage(friend, file, voice) {
+  async function encryptPart(m, key, file, index) {
+    const bytes = await file.slice(index*chunk,(index+1)*chunk).arrayBuffer();
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const cipher = await crypto.subtle.encrypt(cipherParams(m,index,iv),key,bytes);
+    return new Blob([iv,cipher]);
+  }
+  async function makeDraft(m,file) {
+    const key = await importKey(m), parts = [];
+    for (let i=0; i<count(m); i++) parts.push(await encryptPart(m,key,file,i));
+    return {m,encrypted:new Blob(parts)};
+  }
+  async function stage(friend, file, voice, caption) {
     if (!routableDevices(friend).length) throw Error('请先核验好友设备');
     if (file.size > limit) throw Error('单个文件最大 256 MiB');
+    const peer = friend.username, privacy = lanPrivacy.level(peer);
+    const mime = voice?.mime || mediaMime(await file.slice(0,1024).arrayBuffer()) || file.type;
     const id = crypto.randomUUID().replace(/-/g, '');
     const m = parse(JSON.stringify({v:1,id,key:b64(crypto.getRandomValues(new Uint8Array(32))),size:file.size,
       name:voice ? (voice.mime.startsWith('audio/mp4') ? '语音.m4a' : voice.mime.startsWith('audio/ogg') ? '语音.ogg' : '语音.webm') : file.name,
-      type:voice ? 'voice' : 'file', ...voice}), id);
-    try { await local('drafts','add',{m,file},friend.username); }
-    catch (e) {
-      if (e.name === 'ConstraintError') throw Error('请先继续或取消上一份未发完的附件');
-      throw Error('无法保存发送草稿，请检查浏览器可用存储空间');
-    }
-    return upload(friend);
+      type:voice ? 'voice' : 'file', ...voice, mime, caption, privacy}), id);
+    if (running.has(peer)) throw Error('这个会话正在发送附件');
+    activeManifests.set(peer,m); running.add(peer);
+    try {
+      await withDraftLock(peer,async () => {
+        if (await pending(peer)) throw Error('请先继续或取消上一份未发完的附件');
+        if (lanPrivacy.level(peer) === 'high') m.privacy = 'high';
+        if (m.privacy === 'high' && (voice || mediaKind(m))) privateDrafts.set(peer,{m,file});
+        else {
+          const draft = await makeDraft(m,file);
+          try {
+            if (m.privacy === 'high' && (voice || mediaKind(m))) privateDrafts.set(peer,{m,file});
+            else await local('drafts','add',draft,peer);
+          }
+          catch (e) {
+            if (e.name === 'ConstraintError') throw Error('请先继续或取消上一份未发完的附件');
+            throw Error('无法保存发送草稿，请检查浏览器可用存储空间');
+          }
+        }
+        await uploadDraft(friend);
+      });
+    } finally { activeManifests.delete(peer); running.delete(peer); lanComposer.refreshDraft(); }
   }
   async function upload(friend) {
     const peer = friend.username;
@@ -78,7 +146,7 @@ const lanMedia = (() => {
     running.add(peer);
     try {
       return await withDraftLock(peer, () => uploadDraft(friend));
-    } finally { running.delete(peer); lanComposer.refreshDraft(); }
+    } finally { activeManifests.delete(peer); running.delete(peer); lanComposer.refreshDraft(); }
   }
   function withDraftLock(peer, operation) {
     if (!navigator.locks) return operation();
@@ -89,37 +157,75 @@ const lanMedia = (() => {
   }
   async function uploadDraft(friend) {
     const peer = friend.username;
-    const draft = await local('drafts','get',peer);
+    const draft = privateDrafts.get(peer) || await local('drafts','get',peer);
     if (!draft) return;
-    const {m,file} = draft;
-    const key = await importKey(m);
+    const {m,file,encrypted} = draft;
+    if (activeManifests.get(peer)?.privacy === 'high' || lanPrivacy.level(peer) === 'high') m.privacy = 'high';
+    activeManifests.set(peer,m);
+    const key = encrypted ? null : await importKey(m);
     const received = new Set((await relayJson('/v1/files',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({id:m.id,size:m.size})})).received);
     for (let i=0; i<count(m); i++) {
       if (received.has(i)) continue;
       lanComposer.progress(peer, '正在发送 '+m.name+' · '+Math.floor(i/count(m)*100)+'%');
-      const bytes = await file.slice(i*chunk,(i+1)*chunk).arrayBuffer();
-      const iv = crypto.getRandomValues(new Uint8Array(12));
-      const cipher = await crypto.subtle.encrypt(cipherParams(m,i,iv),key,bytes);
-      await request(m,i,new Blob([iv,cipher]));
+      const part = encrypted ? encrypted.slice(i*(chunk+28),(i+1)*(chunk+28)) : await encryptPart(m,key,file,i);
+      await request(m,i,part);
     }
+    if (lanPrivacy.level(peer) === 'high' || privateDrafts.get(peer)?.m.privacy === 'high') m.privacy = 'high';
     await sendViaRelay(friend,label(m),m);
+    privateDrafts.delete(peer);
     await local('drafts','delete',peer);
     lanChat.notify(m.type === 'voice' ? '语音已发送' : '文件已发送');
   }
-  async function pending(peer) { return !!(await local('drafts','getKey',peer)); }
+  async function pending(peer) { return privateDrafts.has(peer) || !!(await local('drafts','getKey',peer)); }
   async function discard(peer) {
-    if (!running.has(peer)) await withDraftLock(peer, () => local('drafts','delete',peer));
+    if (!running.has(peer)) await withDraftLock(peer, async () => {
+      privateDrafts.delete(peer);
+      await local('drafts','delete',peer);
+    });
   }
-  async function download(m, onProgress, sink) {
+  const clearChunks = m => local('chunks','delete',IDBKeyRange.bound([m.id,0],[m.id,count(m)]));
+  async function restrict(peer,protectDraft) {
+    const active = activeManifests.get(peer);
+    if (active && protectDraft) active.privacy = 'high';
+    const media = state.messages.filter(row => row.peer === peer && row.attachment &&
+      (protectDraft || row.attachment.privacy === 'high')).map(row => row.attachment);
+    for (const m of media) await clearChunks(m);
+    if (!protectDraft) return;
+    // Also handle resumable plaintext drafts created by older clients.
+    const draft = await local('drafts','get',peer);
+    if (!draft) return;
+    const restrictedMedia = draft.m.type === 'voice' || mediaKind(draft.m);
+    if (draft.m.privacy === 'high' && draft.encrypted && !restrictedMedia) return;
+    draft.m.privacy = 'high';
+    const replacement = restrictedMedia ? null : draft.file ? await makeDraft(draft.m,draft.file) : draft;
+    const conn = await db();
+    await new Promise((resolve,reject) => {
+      const tx = conn.transaction('drafts','readwrite');
+      const store = tx.objectStore('drafts'), get = store.get(peer);
+      get.onsuccess = () => {
+        if (get.result?.m.id !== draft.m.id) return;
+        if (replacement) store.put(replacement,peer);
+        else { privateDrafts.set(peer,draft); store.delete(peer); }
+      };
+      tx.oncomplete = resolve; tx.onabort = () => reject(tx.error);
+    });
+  }
+  async function download(m, onProgress, sink, {peer,signal,exporting=false}={}) {
     const key = await importKey(m);
     const parts = [];
+    const high = () => lanPrivacy.forMedia(peer,m) === 'high';
+    const check = () => {
+      if (signal?.aborted) throw new DOMException('已取消','AbortError');
+      if (exporting && high() && mediaKind(m)) throw Error('私密媒体仅可临时查看');
+    };
     try {
       for (let i=0; i<count(m); i++) {
+        check();
         const id = [m.id,i];
-        let encrypted = await local('chunks','get',id);
+        let encrypted = !high() && await local('chunks','get',id);
         const cached = !!encrypted;
-        if (!cached) encrypted = await request(m,i);
+        if (!cached) encrypted = await request(m,i,undefined,signal);
         const buf = new Uint8Array(encrypted);
         if (buf.length !== Math.min(chunk, m.size-i*chunk)+28) throw Error('附件分片长度不符');
         let plain;
@@ -128,17 +234,21 @@ const lanMedia = (() => {
           if (cached) await local('chunks','delete',id);
           throw Error('附件完整性校验失败，请重试');
         }
-        if (!cached) {
+        check();
+        if (i === 0 && exporting && high() && mediaMime(plain)) throw Error('私密媒体仅可临时查看');
+        if (!cached && !high()) {
           // Retain verified ciphertext for a retry when space permits.
           try { await local('chunks','put',encrypted,id); } catch { /* The transfer can still finish. */ }
         }
+        check();
         if (sink) await sink.write(plain); else parts.push(plain);
         onProgress(Math.round((i+1)/count(m)*100));
       }
+      check();
       if (sink) await sink.close();
     } catch (e) { if (sink) await sink.abort().catch(() => {}); throw e; }
-    if (m.type !== 'voice') await local('chunks','delete',IDBKeyRange.bound([m.id,0],[m.id,count(m)])).catch(() => {});
+    if (m.type !== 'voice' && !high()) await clearChunks(m).catch(() => {});
     return sink ? null : new Blob(parts,{type:m.type === 'voice' ? m.mime : 'application/octet-stream'});
   }
-  return {stage,upload,pending,discard,parse,label,sizeText,download,running};
+  return {stage,upload,pending,discard,parse,label,sizeText,download,running,mediaMime,mediaKind,restrict,limit};
 })();

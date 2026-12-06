@@ -217,14 +217,14 @@ function referenceExperimentEnabled() { return params.get('pqrefs') !== '0' && (
 function receiptContext(peerAddress) {
   return { localAddress: meAddress(), remoteAddress: peerAddress };
 }
-async function encryptFor(session, text, kind, context) {
-  if (session.mode === 'hybrid') return pqModule().hybridSessionEncrypt(session, text, kind, context);
-  return ECNUcrypto.sessionEncrypt(session, text, kind);
+async function encryptFor(session, text, kind, context, privacy, thread) {
+  if (session.mode === 'hybrid') return pqModule().hybridSessionEncrypt(session, text, kind, context, privacy, thread);
+  return ECNUcrypto.sessionEncrypt(session, text, kind, privacy, thread);
 }
 async function decryptFor(session, payload, context) {
-  if (session.mode === 'hybrid') return pqModule().hybridSessionDecrypt(session, payload, context);
+  if (session.mode === 'hybrid') return pqModule().hybridSessionDecrypt(session, payload, context, !!lanView);
   if (payload.pq_ref != null) throw new Error('PQ reference on a classical session');
-  return ECNUcrypto.sessionDecrypt(session, payload);
+  return ECNUcrypto.sessionDecrypt(session, payload, !!lanView);
 }
 
 // ---- Demo-only crypto (never sent to a relay) ----
@@ -311,7 +311,7 @@ async function removeFriend(f) {
 }
 function currentFriend() {
   const name = lanView ? lanView.peer : $('chat-friend').value;
-  return state.friends.find(f => f.username === name) || null;
+  return state.friends.find(f => f.username === name) || (lanView && (lanGroups.find(name) || lanThreads.find(name))) || null;
 }
 function renderChat() {
   var f = currentFriend(); var box = $('messages'); var fan = $('fanout');
@@ -366,7 +366,7 @@ function renderVoice(snapshot) {
   const ringing = call.state === 'ringing';
   const selector = $('voice-device');
   const previous = selector.value;
-  const devices = routableDevices(f);
+  const devices = f?.group ? [] : routableDevices(f);
   selector.replaceChildren(...devices.map(device => new Option(device, device)));
   if (devices.includes(previous)) selector.value = previous;
   selector.disabled = active || !devices.length;
@@ -400,7 +400,7 @@ function voiceAction(id, action) {
     }
   });
 }
-voiceAction('voice-call', () => voice.start(currentFriend().username + ':' + $('voice-device').value));
+voiceAction('voice-call', () => voice.start((lanView ? lanThreads.contact(currentFriend()) : currentFriend()).username + ':' + $('voice-device').value));
 voiceAction('voice-answer', () => voice.accept());
 voiceAction('voice-decline', () => voice.decline());
 voiceAction('voice-hangup', () => voice.hangup());
@@ -628,7 +628,11 @@ async function sendToDevice(username, device, text, kind, guard) {
     catch (_) { /* retry the lookup on the next send */ }
   }
   const offer = trial && supportsPqRefs === true;
-  var payload = await encryptFor(session, text, kind, offer ? receiptContext(peerAddress) : undefined);
+  const privacy = lanView && (kind === 'chat' || kind === 'file' || kind === 'thread_init') ?
+    lanPrivacy.forMedia(guard?.conversation || username, kind === 'file' ? JSON.parse(text) : null) :
+    lanView && kind === 'group_meta' ? 'group' : null;
+  const thread = lanView && guard?.conversation?.tid ? guard.conversation : null;
+  var payload = await encryptFor(session, text, kind, offer ? receiptContext(peerAddress) : undefined, privacy, thread);
   const initial = payload.x3dh || previous?.unconfirmedInitial;
   assertLocalScope(scope);
   if (guard) {
@@ -643,6 +647,7 @@ async function sendToDevice(username, device, text, kind, guard) {
     dh_pub: payload.dh_pub, n: payload.n, pn: payload.pn, nonce: payload.nonce,
     kind: payload.kind, x3dh: initial || null,
     ...(lanProfile && kind === 'file' ? {attachment_id: JSON.parse(text).id} : {}),
+    ...(lanView && kind === 'group_meta' && guard?.draft?.attachmentId ? {attachment_id:guard.draft.attachmentId} : {}),
     ...(payload.pq_ref ? { pq_ref: payload.pq_ref } : { pq_ct: payload.pq_ct || null })
   };
   const tag = session.mode === 'hybrid' ? HYBRID_TAG : REAL_TAG;
@@ -663,6 +668,7 @@ async function sendToDevice(username, device, text, kind, guard) {
   return tag;
 }
 async function sendViaRelay(f, text, attachment) {
+  if (lanView && f.group) return lanGroups.send(f,text,attachment);
   // UI-only ID groups the per-device delivery records for one send.
   let localMessageId = attachment?.id || null;
   const delivered = (device, tag) => {
@@ -670,6 +676,7 @@ async function sendViaRelay(f, text, attachment) {
       persist(); return;
     }
     state.messages.push({ peer: f.username, dir: 'out', text, ts: Date.now(), ...(attachment ? {attachment} : {}),
+      ...(lanView && lanPrivacy.forMedia(f,attachment) === 'high' ? {privacy:'high'} : {}),
       from_device: state.profile.device, to_device: device, tag: tag,
       ...(localMessageId ? {localMessageId} : {}) });
     if (lanView) persist(); else save();
@@ -815,7 +822,7 @@ async function decryptRelayEnvelope(env, stageMessage) {
     }
   }
   const tag = session.mode === 'hybrid' ? HYBRID_TAG : REAL_TAG;
-  const undo = stageMessage?.(text,tag);
+  const undo = await stageMessage?.(text,tag,session.receivedPrivacy,session.receivedThread);
   try { storeSession(senderAddress, session, { supportsPqRefs, updatedKeys, key }); }
   catch (e) { undo?.(); throw e; }
   if (receipt) {
@@ -837,12 +844,15 @@ function fetchInbox() {
 }
 async function fetchInboxOnce(recheckPairing = true) {
   try {
-    const friend = directoryCacheEnabled() && currentFriend();
+    const selected = directoryCacheEnabled() && currentFriend();
+    const friend = selected && !selected.group && (lanView ? lanThreads.contact(selected) : selected);
     const scope = directoryScope();
     const query = friend ? '&directory_user=' + encodeURIComponent(friend.username) : '';
     const data = await relayJson('/v1/inbox?recipient=' + encodeURIComponent(meAddress()) + query + (lanView ? '&delivery=ack' : ''));
     if (!state.profile || directoryScope() !== scope) return;
-    if (friend && data.directory_version !== cachedDirectory(friend)?.version) {
+    if (lanView) lanTyping.update(data.typing).catch(() => {});
+    if (lanView && data.removed_contacts?.length) await lanSocial.syncRemoved(data.removed_contacts);
+    if (friend && state.friends.includes(friend) && data.directory_version !== cachedDirectory(friend)?.version) {
       // Legacy inboxes delete on fetch. Handle directory errors separately
       // so unrelated, successfully fetched messages can still open.
       try { await withRatchet(() => readFriendDirectory(friend)); }
@@ -887,6 +897,7 @@ async function fetchInboxOnce(recheckPairing = true) {
     }
     if (lanView && data.delivery === 'ack') { renderChat(); await lanDelivery.acknowledge(); }
     else { save(); renderChat(); }
+    if (lanView) await lanGroups.resume();
     if (lanView && data.pairings?.length && await lanPairing.sync(data.pairings) && recheckPairing) {
       return fetchInboxOnce(false);
     }
@@ -985,7 +996,8 @@ $('send-form').addEventListener('submit', async function (ev) {
   if (lanView) submittingDrafts.add(draft);
   try {
     if (state.mode === 'relay') {
-      const sent = await sendViaRelay(f, text);
+      const sent = await sendViaRelay(f, lanView ? lanMessageActions.compose(text,f.username) : text);
+      if (lanView && currentFriend()?.username === f.username) lanMessageActions.cancelReply();
       setStatus('Sent via relay ' + relayBase() + ' to ' + sent.join(', ') + '.');
     } else {
       var devices = (f.devices && f.devices.length) ? f.devices : ['?'];

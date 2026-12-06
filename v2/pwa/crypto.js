@@ -380,22 +380,31 @@
 
   // ---- v1 inner plaintext (client.py _decrypt_envelope, 1-to-1 chat) ----
   var INNER_KINDS = ['chat', 'group_meta', 'file', 'thread_init', 'call'];
-  function buildInnerMessage(text, kind) {
+  function buildInnerMessage(text, kind, privacy, thread) {
     if (typeof text !== 'string') throw new Error('Inner text must be a string');
     return {
-      v: 1, text: text, group: null, kind: kind || 'chat',
-      gstate: null, thread: null, thread_title: null, privacy: null
+      v: privacy === 'high' || privacy === 'group' || thread ? 2 : 1, text: text, group: null, kind: kind || 'chat',
+      gstate: null, thread: thread?.tid || null, thread_title: thread?.title || null, privacy: privacy === 'high' ? 'high' : null
     };
   }
   function wrapInnerText(text, kind) {
     return JSON.stringify(buildInnerMessage(text, kind));
   }
-  function parseInnerMessage(raw, payload) {
+  function parseInnerMessage(raw, payload, supportsPrivacy = false) {
     var inner;
     try { inner = JSON.parse(raw); }
     catch (e) { throw new Error('Inner plaintext is not v1 JSON (message semantic metadata mismatch)'); }
     if (!inner || typeof inner !== 'object') throw new Error('Inner plaintext is not a v1 JSON object');
-    if (inner.v !== 1) throw new Error('Inner plaintext version is not 1');
+    // A client that cannot enforce a private message must not render its text
+    // or export its media through the legacy attachment path.
+    const namedThread = inner.v === 2 && inner.thread != null;
+    if (namedThread && (!['chat','file','thread_init'].includes(inner.kind) ||
+        typeof inner.thread !== 'string' || !/^[a-f0-9]{32}$/.test(inner.thread) ||
+        typeof inner.thread_title !== 'string' || !inner.thread_title.trim() || [...inner.thread_title].length > 64 ||
+        /[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(inner.thread_title))) throw new Error('Invalid conversation metadata');
+    if (inner.v !== 1 && !(supportsPrivacy && inner.v === 2 && (namedThread || inner.privacy === 'high' || inner.kind === 'group_meta'))) {
+      throw new Error('Unsupported inner message version');
+    }
     if (typeof inner.text !== 'string') throw new Error('Inner plaintext has no string text');
     var kind = inner.kind || 'chat';
     if (INNER_KINDS.indexOf(kind) === -1) throw new Error('Inner plaintext kind not recognised');
@@ -415,7 +424,7 @@
     return parseInnerMessage(raw, payload).text;
   }
 
-  async function sessionEncrypt(session, plaintext, kind = 'chat') {
+  async function sessionEncrypt(session, plaintext, kind = 'chat', privacy, thread) {
     var st = session._state;
     if (!st.cks) {
       if (!st.dhr_pub) throw new Error('No peer ratchet public key; cannot build a sending chain');
@@ -434,7 +443,7 @@
     var nonce = randomBytes(12);
     var aad = buildAad(session.localUser, session.remoteUser, n, pn, st.dhs_pub);
     // v1 inner JSON, not raw text: a v1 receiver rejects raw text.
-    var ct = await aesGcmEncrypt(ck.mk, nonce, enc().encode(wrapInnerText(plaintext, kind)), aad);
+    var ct = await aesGcmEncrypt(ck.mk, nonce, enc().encode(JSON.stringify(buildInnerMessage(plaintext, kind, privacy, thread))), aad);
     var payload = {
       dh_pub: b64(st.dhs_pub), n: n, pn: pn, nonce: b64(nonce),
       ciphertext: b64(ct), kind: kind
@@ -519,14 +528,16 @@
       st.nr += 1;
     }
   }
-  async function sessionDecrypt(session, payload) {
+  async function sessionDecrypt(session, payload, supportsPrivacy = false) {
     var candidate = cloneState(session._state);
     var raw = await decryptOn(candidate, session, payload);
     // Parse + cross-check the v1 inner JSON BEFORE committing ratchet
     // state, so a semantic mismatch does not advance the ratchet
     // (mirroring v1's decrypt-on-copy, commit-only-on-success rule).
-    var text = parseInnerText(raw, payload);
+    var inner = parseInnerMessage(raw, payload, supportsPrivacy);
     commitState(session._state, candidate);
+    session.receivedPrivacy = inner.privacy;
+    session.receivedThread = inner.v === 2 && inner.thread ? {tid:inner.thread,title:inner.thread_title} : null;
     if (candidate._receiverInit) {
       session._pendingSk = null;
       // First-message GCM + inner-JSON success: the OPK named in the
@@ -535,7 +546,7 @@
       // core never re-serves it.
       if (session._consumedOpkPub) session._opkConsumed = session._consumedOpkPub;
     }
-    return text;
+    return inner.text;
   }
   async function createInitiatorSession(localUser, remoteUser, me, peerBundle) {
     var x = await x3dhInitiatorSecret(me, peerBundle);
