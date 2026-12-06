@@ -50,6 +50,7 @@ var NS = params.get('profile') ? '-' + params.get('profile').replace(/[^A-Za-z0-
 // Only the authenticated LAN host supplies this element. Each issued login
 // has its own device and browser storage namespace on this origin.
 const lanProfile = document.querySelector('meta[name="ecnu-lan-device"]')?.dataset;
+const lanView = lanProfile && typeof lanChat !== 'undefined' ? lanChat : null;
 if (lanProfile) NS = '-lan-' + lanProfile.device;
 var STORE_KEY = 'ecnu-chat-v2' + NS;
 var BC_NAME = 'ecnu-chat-v2-demo';
@@ -103,9 +104,12 @@ function load() {
   return { profile: null, friends: [], messages: [], seen: [], sessions: {}, relayUrl: 'http://127.0.0.1:8765', mode: 'relay' };
 }
 function persist() { localStorage.setItem(STORE_KEY, JSON.stringify(state)); }
-function save() { try { persist(); } catch (e) { setStatus('Store write failed: ' + e.message); } }
+function save() { try { persist(); } catch (e) { setStatus('Store write failed: ' + e.message, '本机保存失败：' + e.message); } }
 function $(id) { return document.getElementById(id); }
-function setStatus(t) { $('status').textContent = 'Status: ' + t; }
+function setStatus(t, translated) {
+  if (lanView) { lanView.notify(translated); return; }
+  $('status').textContent = 'Status: ' + t;
+}
 function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
 function b64(bytes) { var s = ''; bytes.forEach(function (b) { s += String.fromCharCode(b); }); return btoa(s); }
 function unb64(s) { var bin = atob(s); var out = new Uint8Array(bin.length); for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i); return out; }
@@ -245,6 +249,7 @@ function renderProfile() {
     $('username').readOnly = $('relay-url').readOnly = true;
     $('mode').disabled = true;
   }
+  if (lanView) { lanView.profile(p); return; }
   if (!p) { $('profile').innerHTML = 'No identity yet. Register above.'; return; }
   $('profile').innerHTML =
     '<strong>Identity:</strong> ' + esc(p.username) + ':' + esc(p.device) +
@@ -256,6 +261,7 @@ function renderProfile() {
     'Exchange device invites over a channel you trust.</small>';
 }
 function renderFriends() {
+  if (lanView) { lanView.friends(); return; }
   var list = $('friend-list'); var sel = $('chat-friend');
   var cur = sel.value;
   list.innerHTML = ''; sel.innerHTML = '<option value="">— pick a friend —</option>';
@@ -271,24 +277,29 @@ function renderFriends() {
     if (pending?.length) li.appendChild(document.createTextNode(' · Pending fingerprint verification: ' +
       pending.map(row => row.device).join(', ') + '. Add the matching device invite.'));
     var rm = document.createElement('button'); rm.textContent = 'Remove'; rm.type = 'button';
-    rm.onclick = async function () {
-      const call = voice && voice.snapshot();
-      if (call && call.peer?.split(':')[0] === f.username && call.state !== 'ended') {
-        try { await voice.hangup(); } catch (e) { setStatus('Call ended locally: ' + e.message); }
-      }
-      state.friends = state.friends.filter(friend => friend !== f);
-      save(); renderFriends(); renderChat();
-    };
+    rm.onclick = () => removeFriend(f);
     li.appendChild(document.createTextNode(' ')); li.appendChild(rm);
     list.appendChild(li);
     var opt = document.createElement('option'); opt.value = f.username; opt.textContent = f.username; sel.appendChild(opt);
   });
   if (cur) sel.value = cur;
 }
-function currentFriend() { var n = $('chat-friend').value; return state.friends.find(function (f) { return f.username === n; }) || null; }
+async function removeFriend(f) {
+  const call = voice && voice.snapshot();
+  if (call && call.peer?.split(':')[0] === f.username && call.state !== 'ended') {
+    try { await voice.hangup(); } catch (e) { setStatus('Call ended locally: ' + e.message, '通话已在本机结束'); }
+  }
+  state.friends = state.friends.filter(friend => friend !== f);
+  save(); renderFriends(); renderChat();
+}
+function currentFriend() {
+  const name = lanView ? lanView.peer : $('chat-friend').value;
+  return state.friends.find(f => f.username === name) || null;
+}
 function renderChat() {
   var f = currentFriend(); var box = $('messages'); var fan = $('fanout');
   renderVoice();
+  if (lanView) { lanView.conversation(f); return; }
   if (!f) { box.textContent = 'Pick a friend to see this conversation.'; fan.textContent = ''; return; }
   var devices = routableDevices(f);
   fan.innerHTML = 'Fan-out for <strong>' + esc(f.username) + '</strong>: one envelope per device — ' +
@@ -357,6 +368,7 @@ function renderVoice(snapshot) {
   else if (state.mode !== 'relay') status = 'Switch to relay mode to call.';
   else status = 'Select a friend and a device to call.';
   $('voice-status').textContent = status;
+  if (lanView) lanView.voiceState(call, active, !!voice);
   // Keep the identity and relay that authenticated the call until it ends.
   for (const input of $('register-form').elements) input.disabled = active;
   if (lanProfile) $('mode').disabled = true;
@@ -365,7 +377,7 @@ function renderVoice(snapshot) {
 function voiceAction(id, action) {
   $(id).addEventListener('click', async () => {
     try { await action(); }
-    catch (e) { $('voice-status').textContent = 'Call error: ' + e.message; }
+    catch (e) { $('voice-status').textContent = (lanView ? '通话失败：' : 'Call error: ') + e.message; }
   });
 }
 voiceAction('voice-call', () => voice.start(currentFriend().username + ':' + $('voice-device').value));
@@ -606,9 +618,12 @@ async function sendToDevice(username, device, text, kind, guard) {
   return session.mode === 'hybrid' ? HYBRID_TAG : REAL_TAG;
 }
 async function sendViaRelay(f, text) {
+  // UI-only ID groups the per-device delivery records for one send.
+  const localMessageId = lanView ? crypto.randomUUID() : null;
   const delivered = (device, tag) => {
     state.messages.push({ peer: f.username, dir: 'out', text: text, ts: Date.now(),
-      from_device: state.profile.device, to_device: device, tag: tag });
+      from_device: state.profile.device, to_device: device, tag: tag,
+      ...(localMessageId ? {localMessageId} : {}) });
     save(); renderChat();
   };
   if (directoryCacheEnabled()) {
@@ -760,14 +775,14 @@ async function fetchInboxOnce() {
           delete friend.directory;
           friend.devices = [];
         }
-        setStatus('Device directory unavailable: ' + e.message);
+        setStatus('Device directory unavailable: ' + e.message, '设备目录暂时无法读取：' + e.message);
       }
     }
     const list = data.envelopes || [];
     for (const env of list) {
       if (env.message_type === 'pq_ack_v1') {
         try { await withRatchet(() => receivePqReceipt(env)); }
-        catch (e) { setStatus('PQ receipt ignored: ' + e.message); }
+        catch (e) { setStatus('PQ receipt ignored: ' + e.message, '已忽略无效的封装回执'); }
         continue;
       }
       const [peer, device] = env.sender.split(':');
@@ -776,7 +791,7 @@ async function fetchInboxOnce() {
         if (env.kind === 'call') {
           if (voice && knownVoiceDevice(peer, device) && state.mode === 'relay') {
             try { await voice.receive(env.sender, JSON.parse(message.text)); }
-            catch (e) { setStatus('Call signalling failed: ' + e.message); }
+            catch (e) { setStatus('Call signalling failed: ' + e.message, '通话信令失败：' + e.message); }
           }
           continue;
         }
@@ -789,14 +804,17 @@ async function fetchInboxOnce() {
     }
     save(); renderChat();
     setStatus('Inbox fetched from relay: ' + list.length + ' envelope(s).');
-  } catch (e) { setStatus('Relay unreachable or inbox failed (' + e.message + ')'); }
+  } catch (e) { setStatus('Relay unreachable or inbox failed (' + e.message + ')', '收取失败，请检查与局域网主机的连接。'); }
 }
 
+let registering = false;
 $('register-form').addEventListener('submit', async function (ev) {
   ev.preventDefault();
+  if (registering) return;
   var username = $('username').value.trim();
   if (!USER_RE.test(username)) { alert('Username must be 3–20 chars: letters, digits, underscore only (same rule as v1).'); return; }
   try {
+    registering = true;
     state.relayUrl = configuredRelayUrl($('relay-url').value.trim() || state.relayUrl);
     state.mode = lanProfile ? 'relay' : $('mode').value;
     var device = lanProfile?.device || ((state.profile && state.profile.username === username) ? state.profile.device : randomDeviceId());
@@ -810,12 +828,19 @@ $('register-form').addEventListener('submit', async function (ev) {
     var fingerprint = await ECNUcrypto.fingerprintOf(id.ikSign.publicKey);
     state.profile = { username: username, device: device, identity: ECNUcrypto.serializeIdentity(id), fingerprint: fingerprint, createdAt: Date.now() };
     if (keptPq) state.profile.pq = keptPq;
-    save(); renderAll();
+    if (lanView) { state.profile.lanRegistrationPending = true; persist(); }
+    else save();
+    renderAll();
     setStatus('Registered ' + username + ':' + device + ' locally (real identity keys generated in this browser).');
     if (state.mode === 'relay') {
-      try { await registerDeviceWithRelay(); renderAll(); } catch (e) { setStatus('Local identity ready, but relay registration failed: ' + e.message); }
+      try {
+        await registerDeviceWithRelay();
+        if (lanView) { delete state.profile.lanRegistrationPending; persist(); }
+        renderAll();
+      } catch (e) { setStatus('Local identity ready, but relay registration failed: ' + e.message, '启用失败，请检查连接后重试。' + e.message); }
     }
-  } catch (e) { $('relay-url').value = state.relayUrl; alert('Registration failed: ' + e.message); }
+  } catch (e) { $('relay-url').value = state.relayUrl; alert((lanView ? '启用设备失败：' : 'Registration failed: ') + e.message); }
+  finally { registering = false; }
 });
 $('mode').addEventListener('change', function () { state.mode = $('mode').value; save(); renderAll(); setStatus('Mode: ' + state.mode); });
 $('relay-url').addEventListener('change', function () {
@@ -833,9 +858,13 @@ $('add-friend-form').addEventListener('submit', async function (ev) {
     var lines = raw.split(/\n/).map(function (s) { return s.trim(); }).filter(Boolean);
     if (lines.length >= 1 && USER_RE.test(lines[0])) f = { username: lines[0], relay: lines[1] || '', fingerprint: lines[2] || '', device: lines[3] || '' };
   }
-  if (!f) { alert('Could not parse invite. Use JSON or lines: username, relay URL, fingerprint, [device].'); return; }
-  if (!USER_RE.test(f.username)) { alert('Invalid friend username.'); return; }
+  if (!f) { alert(lanView ? '无法读取邀请，请粘贴对方复制的完整邀请。' : 'Could not parse invite. Use JSON or lines: username, relay URL, fingerprint, [device].'); return; }
+  if (!USER_RE.test(f.username)) { alert(lanView ? '邀请中的用户名无效。' : 'Invalid friend username.'); return; }
   const existing = state.friends.find(x => x.username === f.username);
+  if (lanView) {
+    await lanView.addInvite(f, existing);
+    return;
+  }
   if (existing) {
     if (state.mode !== 'relay' || !directoryCacheEnabled()) { alert('Friend already added.'); return; }
     try {
@@ -854,7 +883,7 @@ $('add-friend-form').addEventListener('submit', async function (ev) {
   }
 });
 
-$('chat-friend').addEventListener('change', renderChat);
+$('chat-friend')?.addEventListener('change', renderChat);
 $('send-form').addEventListener('submit', async function (ev) {
   ev.preventDefault();
   var f = currentFriend(); var text = $('message-text').value;
@@ -878,10 +907,11 @@ $('send-form').addEventListener('submit', async function (ev) {
       save(); renderChat();
       setStatus('Sent in local DEMO mode only (NOT real E2EE, never sent to a relay).');
     }
-    $('message-text').value = '';
-  } catch (e) { alert('Send failed: ' + e.message); }
+    if (!lanView || (f === currentFriend() && $('message-text').value === text)) $('message-text').value = '';
+    if (lanView) lanView.updateComposer();
+  } catch (e) { alert((lanView ? '发送失败：' : 'Send failed: ') + e.message); }
 });
-$('simulate-reply').addEventListener('click', async function () {
+$('simulate-reply')?.addEventListener('click', async function () {
   var f = currentFriend();
   if (!state.profile || !f) { alert('Register and pick a friend first.'); return; }
   if (state.mode !== 'demo') { alert('Simulated reply is demo-mode only. Switch Mode to Local demo to use it; in relay mode, use a second identity / peer tab through the relay.'); return; }
@@ -893,16 +923,17 @@ $('simulate-reply').addEventListener('click', async function () {
       to_device: state.profile.device, ts: Date.now(), iv: enc.iv, ciphertext: enc.ciphertext });
   } catch (e) { alert('Simulated reply failed: ' + e.message); }
 });
-$('open-peer-tab').addEventListener('click', function () {
+$('open-peer-tab')?.addEventListener('click', function () {
   window.open(location.pathname + '?profile=peer', '_blank');
 });
 $('copy-invite').addEventListener('click', function () {
   if (!state.profile) { alert('Register first.'); return; }
   var invite = JSON.stringify({ username: state.profile.username, device: state.profile.device, relay: state.relayUrl, fingerprint: state.profile.fingerprint });
-  if (navigator.clipboard) navigator.clipboard.writeText(invite).then(function () { setStatus('Invite copied.'); }, function () { prompt('Copy your invite:', invite); });
-  else prompt('Copy your invite:', invite);
+  const copyLabel = lanView ? '复制本机设备邀请' : 'Copy your invite:';
+  if (navigator.clipboard) navigator.clipboard.writeText(invite).then(function () { setStatus('Invite copied.', '已复制本机邀请'); }, function () { prompt(copyLabel, invite); });
+  else prompt(copyLabel, invite);
 });
-$('clear-demo').addEventListener('click', function () {
+$('clear-demo')?.addEventListener('click', function () {
   if (!confirm('Clear all data (identity, friends, messages, sessions) in this browser namespace?')) return;
   localStorage.removeItem(STORE_KEY); location.reload();
 });

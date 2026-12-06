@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#17212b">
+  <title>ECNUchat · 聊天</title>
+  <link rel="icon" href="/icon-192.png">
+  <link rel="stylesheet" href="/chat.css">
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-contacts" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v2"/><circle cx="9.5" cy="7" r="3"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a3 3 0 0 1 0 5.75"/></symbol>
+    <symbol id="i-moments" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2"/><circle cx="12" cy="12" r="3.2"/><path d="M8 5.2 9.2 3h5.6L16 5.2"/></symbol>
+    <symbol id="i-box" viewBox="0 0 24 24"><path d="M3 8h18v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8z"/><path d="M3 8 5.5 4h13L21 8"/><path d="M3 12h6a3 3 0 0 0 6 0h6"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9c.3.6.9 1 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></symbol>
+    <symbol id="i-emoji" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><path d="M9 9h.01M15 9h.01"/></symbol>
+    <symbol id="i-paperclip" viewBox="0 0 24 24"><path d="m21.4 11.1-8.5 8.5a5.5 5.5 0 0 1-7.8-7.8l8.5-8.5a3.7 3.7 0 0 1 5.2 5.2l-8.5 8.5a1.8 1.8 0 0 1-2.6-2.6l7.8-7.8"/></symbol>
+    <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M6 11a6 6 0 0 0 12 0"/><path d="M12 17v4M8 21h8"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="M22 2 11 13M22 2 15 22l-4-9L2 9l20-7z"/></symbol>
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 5 8 12l7 7"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M21 12a8.5 8.5 0 0 1-8.5 8.5c-1.2 0-2.3-.2-3.4-.7L4 21l1.3-4.6A8.5 8.5 0 1 1 21 12z"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="m20 20-3.5-3.5"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><path d="M5 12h.1M12 12h.1M19 12h.1" stroke-width="3"/></symbol>
+  </svg>
+  <main id="activation">
+    <form id="register-form">
+      <span class="logo"><svg><use href="#i-send"/></svg></span>
+      <h1>基于ECDH与AES-GCM的<br>端到端加密聊天室</h1>
+      <label for="username">当前账号</label>
+      <input id="username" readonly>
+      <input type="hidden" id="relay-url"><input type="hidden" id="mode" value="relay">
+      <p>首次使用会在此浏览器生成聊天密钥。清除网站数据会移除密钥和聊天记录。</p>
+      <button class="primary" type="submit">启用这台设备</button>
+    </form>
+  </main>
+  <main id="workspace" hidden>
+    <aside id="sidebar" aria-label="会话列表">
+      <header class="list-tools">
+        <button id="open-menu" class="icon" aria-label="菜单"><svg><use href="#i-menu"/></svg></button>
+        <button id="side-back" class="icon" aria-label="返回聊天" hidden><svg><use href="#i-back"/></svg></button>
+        <strong id="side-title" hidden></strong>
+        <label class="search" id="search-field"><input id="search" type="search" placeholder="搜索" aria-label="搜索会话"></label>
+        <button id="new-chat" class="icon" aria-label="新建聊天" title="新建聊天"><svg><use href="#i-plus"/></svg></button>
+      </header>
+      <nav id="menu" aria-label="主菜单" hidden>
+        <div class="account"><span id="my-avatar" class="avatar"></span><strong id="my-name"></strong></div>
+        <button class="menu-item" data-pane="chats"><svg><use href="#i-chat"/></svg>聊天</button>
+        <button class="menu-item" data-pane="contacts"><svg><use href="#i-contacts"/></svg>联系人</button>
+        <button class="menu-item" disabled title="局域网试用版暂未提供朋友圈"><svg><use href="#i-moments"/></svg>朋友圈</button>
+        <button class="menu-item" disabled title="局域网试用版暂未提供文件传输"><svg><use href="#i-box"/></svg>文件</button>
+        <button class="menu-item" data-pane="settings"><svg><use href="#i-settings"/></svg>设置</button>
+      </nav>
+      <section id="settings" hidden>
+        <h3>主题</h3>
+        <div id="themes"><button data-theme="telegram">夜间</button><button data-theme="wechat">微信</button><button data-theme="telegram_light">日间</button></div>
+        <button class="menu-item" id="fetch-inbox">收取消息</button>
+        <details><summary>本机身份指纹</summary><p id="profile"></p><p>密钥保存在此浏览器中。清除网站数据会移除本机身份。</p></details>
+      </section>
+      <div id="friend-list"></div>
+      <div id="empty-list" class="empty">
+        <svg><use href="#i-chat"/></svg><strong>还没有聊天</strong>
+        <button id="empty-add" class="link">添加好友</button>
+      </div>
+    </aside>
+    <section id="conversation" aria-label="当前会话">
+      <div id="choose-chat" class="empty">选择一个聊天</div>
+      <header id="chat-head" hidden>
+        <button class="icon" id="back" aria-label="返回会话列表"><svg><use href="#i-back"/></svg></button>
+        <span id="peer-avatar" class="avatar"></span>
+        <div class="peer-title"><strong id="peer-name"></strong><small id="fanout"></small></div>
+        <button id="chat-details" class="icon" aria-label="更多" title="更多"><svg><use href="#i-more"/></svg></button>
+      </header>
+      <div id="messages" hidden></div>
+      <form id="send-form" hidden>
+        <button id="emoji-button" class="icon" type="button" aria-label="表情" aria-expanded="false"><svg><use href="#i-emoji"/></svg></button>
+        <div id="emoji-panel" role="group" aria-label="选择表情" hidden></div>
+        <button class="icon" type="button" aria-label="附件（暂未开放）" title="局域网试用版暂未提供文件传输" disabled><svg><use href="#i-paperclip"/></svg></button>
+        <textarea id="message-text" rows="1" aria-label="消息" placeholder="输入消息…" enterkeyhint="send"></textarea>
+        <button class="icon send" type="submit" aria-label="发送"><svg><use href="#i-send"/></svg></button>
+      </form>
+    </section>
+  </main>
+  <dialog id="pair">
+    <header><h2>添加好友</h2><button class="close" aria-label="关闭">×</button></header>
+    <p>双方当面交换设备邀请，各自在这里粘贴对方的邀请，核验后就能聊天。</p>
+    <button id="copy-invite" class="secondary">复制我的邀请</button>
+    <form id="add-friend-form">
+      <label for="invite">对方的设备邀请</label>
+      <textarea id="invite" rows="3" placeholder="粘贴邀请" required></textarea>
+      <button type="submit" class="primary">核验并添加</button>
+    </form>
+    <output id="pair-status" role="status"></output>
+  </dialog>
+  <dialog id="details">
+    <header><h2>会话详情</h2><button class="close" aria-label="关闭">×</button></header>
+    <h3>设备与身份指纹</h3><div id="pins"></div>
+    <button class="secondary" id="verify-device">核验设备邀请</button>
+    <button class="menu-item" id="open-call">语音通话</button>
+    <button class="menu-item danger" id="remove-friend">移除好友</button>
+  </dialog>
+  <dialog id="call">
+    <header><h2>语音通话</h2><button class="close" aria-label="关闭">×</button></header>
+    <label for="voice-device">对方的设备</label><select id="voice-device"></select>
+    <p id="voice-status" role="status"></p>
+    <button id="voice-call" class="primary">呼叫</button><button id="voice-answer" class="primary" hidden>接听</button>
+    <button id="voice-decline" class="secondary" hidden>拒绝</button><button id="voice-hangup" class="secondary" hidden>挂断</button>
+    <button id="voice-mute" class="secondary" hidden>静音</button><audio id="voice-audio" controls hidden></audio>
+  </dialog>
+  <output id="status" role="status"></output>
+  <script src="/vendor/nacl-fast.min.js"></script>
+  <script src="/vendor/mlkem/mlkem-bundle.js"></script>
+  <script src="/crypto.js"></script><script src="/crypto-pq.js"></script>
+  <script src="/voice-signalling.js"></script><script src="/voice.js"></script>
+  <script src="/directory.js"></script><script src="/chat.js"></script><script src="/app.js"></script>
+</body>
+</html>

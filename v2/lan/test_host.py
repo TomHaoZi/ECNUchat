@@ -87,30 +87,57 @@ def test_hybrid_chat_on_lan(lan):
             "--no-proxy-server", "--ignore-certificate-errors-spki-list=" + pin])
         def device(name, chosen_password=None):
             device_id, password = server.devices.issue(name, chosen_password)
-            ctx = browser.new_context(http_credentials={"username": name, "password": password, "origin": url})
+            size = {"width": 390, "height": 844} if name == "bobby" else {"width": 1140, "height": 760}
+            ctx = browser.new_context(viewport=size, http_credentials={"username": name, "password": password, "origin": url})
             page = ctx.new_page()
             # Keep the ordering of the two real inbox polls deterministic.
             page.add_init_script("window.setInterval = () => 0")
             page.goto(url)
             assert page.evaluate("isSecureContext && !!crypto.subtle && directoryCacheEnabled()")
-            page.locator("#register-form button").click()
-            pw.expect(page.locator("#status")).to_contain_text("Registered device with relay")
-            invite = page.evaluate("({username:state.profile.username, device:state.profile.device, relay:relayBase(), fingerprint:state.profile.fingerprint})")
+            assert page.locator("html").get_attribute("lang") == "zh-CN"
+            if name == "alice":
+                register_path = "**/v1/devices/register"
+                page.route(register_path, lambda route: route.fulfill(status=503, body="{}"))
+                page.get_by_role("button", name="启用这台设备").click()
+                pw.expect(page.locator("#status")).to_contain_text("启用失败")
+                original_fingerprint = page.evaluate("state.profile.fingerprint")
+                page.unroute(register_path)
+                page.reload()
+            page.get_by_role("button", name="启用这台设备").click()
+            pw.expect(page.get_by_placeholder("搜索")).to_be_visible()
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            page.get_by_role("button", name="菜单").click()
+            page.locator("#sidebar").get_by_role("button", name="设置", exact=True).click(timeout=2000)
+            page.get_by_role("button", name="微信", exact=True).click()
+            assert page.locator("html").get_attribute("data-theme") == "wechat"
+            page.get_by_role("button", name="夜间", exact=True).click()
+            page.get_by_role("button", name="返回聊天").click()
+            ctx.grant_permissions(["clipboard-read", "clipboard-write"], origin=url)
+            page.get_by_role("button", name="新建聊天").click()
+            page.get_by_role("button", name="复制我的邀请").click()
+            pw.expect(page.locator("#pair-status")).to_have_text("已复制本机邀请")
+            invite = json.loads(page.evaluate("navigator.clipboard.readText()"))
+            page.get_by_role("button", name="关闭").click()
             assert invite["device"] == device_id
+            if name == "alice":
+                assert invite["fingerprint"] == original_fingerprint
             return page, invite
 
         def add(page, invite):
+            if page.get_by_role("button", name="返回会话列表").is_visible():
+                page.get_by_role("button", name="返回会话列表").click()
+            page.get_by_role("button", name="新建聊天").click()
             page.locator("#invite").fill(json.dumps(invite))
             page.locator("#add-friend-form button").click()
             deadline = time.monotonic() + 5
             while not page.evaluate("d => state.friends.some(f => f.devices.includes(d))", invite["device"]):
                 assert time.monotonic() < deadline, page.locator("#status").inner_text()
                 time.sleep(0.05)
-            page.locator("#chat-friend").select_option(invite["username"])
+            page.get_by_role("button", name="打开与 " + invite["username"] + " 的聊天").click()
 
         def send(page, text):
             page.locator("#message-text").fill(text)
-            page.locator("#send-form button").click()
+            page.get_by_role("button", name="发送", exact=True).click()
             pw.expect(page.locator("#message-text")).to_have_value("")
             pw.expect(page.locator("#messages")).to_contain_text(text)
 
@@ -124,8 +151,17 @@ def test_hybrid_chat_on_lan(lan):
                                                             (invite["device"],))]
         alice, a = device("alice", "example-test-secret")
         bob, b = device("bobby")
+        bob.get_by_role("button", name="新建聊天").click()
+        bob.locator("#invite").fill(json.dumps(dict(a, fingerprint="0" * 64)))
+        bob.get_by_role("button", name="核验并添加").click()
+        pw.expect(bob.locator("#pair-status")).to_contain_text("未能核验")
+        assert not bob.evaluate("state.friends.length")
+        bob.get_by_role("button", name="关闭").click()
         add(alice, b)
         add(bob, a)
+        bob.get_by_role("button", name="表情", exact=True).click()
+        bob.get_by_role("button", name="👍", exact=True).click()
+        pw.expect(bob.locator("#message-text")).to_have_value("👍")
         send(alice, "first LAN secret")
         full, = envelopes(b)
         ct = base64.b64decode(full["pq_ct"], validate=True)
@@ -143,7 +179,11 @@ def test_hybrid_chat_on_lan(lan):
         bob.context.set_offline(False)
         bob.reload()
         receive(bob, "queued LAN secret")
-        bob.locator("#chat-friend").select_option(a["username"])
+        assert bob.evaluate("state.profile.fingerprint") == b["fingerprint"]
+        bob.get_by_role("button", name="打开与 alice 的聊天").click()
+        pw.expect(bob.get_by_placeholder("搜索")).to_be_hidden()
+        pw.expect(bob.locator("#messages")).to_contain_text("queued LAN secret")
+        assert bob.evaluate("document.documentElement.scrollWidth <= innerWidth")
         send(bob, "LAN reply")
         receive(alice, "LAN reply")
         bob2, b2 = device("bobby")
@@ -155,4 +195,5 @@ def test_hybrid_chat_on_lan(lan):
         send(alice, "both devices")
         receive(bob, "both devices")
         receive(bob2, "both devices")
+        assert alice.locator(".bubble", has_text="both devices").count() == 1
         browser.close()

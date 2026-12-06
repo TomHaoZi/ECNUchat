@@ -22,6 +22,7 @@ from v2.lan.tls import certificates
 from v2.relay.relay import ApiError, DIRECTORY_HEADER, Relay, SQLiteStore, USERNAME_RE
 
 PWA = Path(__file__).resolve().parents[1] / "pwa"
+LAN_WEB = Path(__file__).resolve().with_name("web")
 DEFAULT_STATE = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "ECNUchat-LAN"
 
 
@@ -130,16 +131,19 @@ class LanHandler(BaseHTTPRequestHandler):
     def asset(self, path, identity):
         name = "index.html" if path == "/" else path.lstrip("/")
         file = (PWA / name).resolve()
-        if not file.is_relative_to(PWA) or file.suffix not in {".html", ".js", ".css", ".png", ".json"} or not file.is_file():
+        if not file.is_relative_to(PWA):
+            raise ApiError(404, "NOT_FOUND", "Unknown asset")
+        if file.relative_to(PWA).as_posix() in {"index.html", "chat.css", "chat.js"}:
+            file = LAN_WEB / file.name
+        if file.suffix not in {".js", ".css", ".png", ".json"} and file != LAN_WEB / "index.html":
+            raise ApiError(404, "NOT_FOUND", "Unknown asset")
+        if not file.is_file():
             raise ApiError(404, "NOT_FOUND", "Unknown asset")
         data = file.read_bytes()
-        if file == PWA / "index.html":
+        if file == LAN_WEB / "index.html":
             user, device = identity
             meta = f'<meta name="ecnu-lan-device" data-user="{user}" data-device="{device}">'
             data = data.replace(b"</head>", meta.encode() + b"</head>")
-            hint = ("<p><b>局域网聊天</b>　首次打开请点 Register 生成本机密钥。双方各点 Copy my invite，"
-                    "当面交换并将对方的邀请粘贴到 Add friend，再发送消息。</p>")
-            data = data.replace(b"<header>", b"<header>" + hint.encode())
         self.reply(200, data, mimetypes.guess_type(name)[0] or "application/octet-stream")
 
     def api(self, path, identity):
