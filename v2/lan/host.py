@@ -12,7 +12,7 @@ import re
 import secrets
 import sqlite3
 import ssl
-from contextlib import closing
+from contextlib import closing, contextmanager
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -20,9 +20,10 @@ from urllib.parse import parse_qs, urlsplit
 
 from v2.lan.auth import BrowserAuth
 from v2.lan.attachments import CHUNK
+from v2.lan.discovery import is_site_name, serve_site
 from v2.lan.group_heads import reset_groups
 from v2.lan.pairing import LanMailbox
-from v2.lan.tls import certificates
+from v2.lan.tls import certificate_directory, certificates
 from v2.lan.typing import Typing
 from v2.relay.relay import ApiError, DIRECTORY_HEADER, Relay, USERNAME_RE
 
@@ -107,27 +108,38 @@ class LanHandler(BaseHTTPRequestHandler):
 
     def handle_request(self):
         try:
-            if self.headers.get("Host") != self.server.authority:
+            hosts = self.headers.get_all("Host", [])
+            route = self.server.sites.get(hosts[0]) if len(hosts) == 1 else None
+            if route is None or self.connection.context is not route[0]:
                 raise ApiError(400, "BAD_HOST", "Use the printed address")
+            self.origin = route[1]
             path = urlsplit(self.path)
-            if (self.headers.get("Origin") not in (None, "https://" + self.server.authority)
+            origins = self.headers.get_all("Origin", [])
+            if (origins not in ([], [self.origin])
                     or (path.path.startswith("/v1/") and self.headers.get("Sec-Fetch-Site") == "cross-site")):
                 raise ApiError(403, "BAD_ORIGIN", "Use the host's chat page")
             auth = self.server.auth
+            if self.command == "GET" and path.path == "/lan-site.json":
+                self.reply(200, {"origin": self.server.site_origin, "legacy_origin": self.server.legacy_origin})
+                return
+            if self.command == "GET" and path.path == "/fixed-ca.cer" and self.server.fixed_ca_der is not None:
+                self.reply(200, self.server.fixed_ca_der, "application/pkix-cert")
+                return
             if self.command == "GET" and path.path == "/help":
                 self.reply(200, (LAN_WEB / "help.html").read_bytes(), "text/html; charset=utf-8")
                 return
             token = auth.token(self.headers.get("Cookie", ""))
             if path.path.startswith("/auth/") and self.command == "POST":
-                if self.headers.get("Origin") != auth.origin:
+                if origins != [self.origin]:
                     raise ApiError(403, "BAD_ORIGIN", "Use the host's login page")
                 self.auth_action(path.path, token)
                 return
-            identity = auth.session(token)
+            identity = auth.session(token, self.origin, hide_moved=not path.path.startswith("/v1/"))
             if not identity:
                 if self.command == "GET" and path.path in ("/", "/index.html"):
                     self.reply(200, (LAN_WEB / "login.html").read_bytes(), "text/html; charset=utf-8")
-                elif self.command == "GET" and path.path in ("/login.js", "/chat.css", "/icon-192.png",
+                elif self.command == "GET" and path.path in ("/login.js", "/chat.css", "/icon-192.png", "/move.html",
+                                                             "/move.js", "/origin-guard.js",
                                                              "/vendor/nacl-fast.min.js", "/crypto.js"):
                     self.asset(path.path, None)
                 else:
@@ -139,7 +151,7 @@ class LanHandler(BaseHTTPRequestHandler):
             if self.headers.get("X-ECNU-Device") != identity[1]:
                 raise ApiError(401, "SESSION_CHANGED", "Sign in with this device")
             if self.server.relay.store.is_revoked(*identity):
-                auth.logout(token)
+                auth.logout(token, self.origin)
                 self.reply(401, {"error": "DEVICE_REVOKED"}, cookie=auth.cookie(""))
                 return
             epoch = self.server.relay.store.group_heads.epoch()
@@ -147,10 +159,15 @@ class LanHandler(BaseHTTPRequestHandler):
                 # Even previously deployed pages reload their authenticated HTML
                 # on 401. Keep the cookie so the new page can clean local history.
                 raise ApiError(401, "GROUP_RESET_REQUIRED", "请刷新页面同步群聊")
-            status, result = self.api(path, identity)
+            with auth.device_access(identity[1], self.origin) as access:
+                status, result = self.api(path, identity, access)
             self.reply(status, result, "application/octet-stream" if isinstance(result, bytes) else "application/json")
         except ApiError as e:
             self.reply(e.status, {"error": e.code, "message": e.message})
+        except sqlite3.OperationalError as error:
+            if getattr(error, "sqlite_errorcode", None) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+            self.reply(503, {"error": "RETRY", "message": "Please retry shortly"})
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
 
@@ -173,12 +190,17 @@ class LanHandler(BaseHTTPRequestHandler):
     def auth_action(self, path, token):
         auth = self.server.auth
         body = self.json_body(8192)
+        move_from = body.get("moveFrom")
+        if "moveFrom" in body and (path not in ("/auth/login", "/auth/finish")
+                or self.origin != self.server.site_origin or self.origin == self.server.legacy_origin
+                or move_from not in self.server.legacy_origins):
+            raise ApiError(403, "BAD_ORIGIN", "Choose the original site for this LAN")
         if path == "/auth/logout":
-            auth.logout(token)
+            auth.logout(token, self.origin)
             self.reply(200, {"ok": True}, cookie=auth.cookie(""))
             return
         if path == "/auth/finish":
-            session = auth.finish(body, token)
+            session = auth.finish(body, token, self.origin, move_from)
             self.reply(200, {"ok": True}, cookie=auth.cookie(session))
             return
         if path not in ("/auth/register", "/auth/login"):
@@ -208,7 +230,7 @@ class LanHandler(BaseHTTPRequestHandler):
                 previous_key = record.get("identity_key") or (record.get("public_keys") or {}).get("ik_sign_pub")
                 if not isinstance(previous_key, str) or not previous_key:
                     raise ApiError(403, "DEVICE_KEY_MISMATCH", "Previously registered signing key is unavailable")
-            challenge = auth.begin(user, device, previous_key)
+            challenge = auth.begin(user, device, previous_key, self.origin, move_from)
             challenge["needsBundle"] = record is None
             self.reply(200, challenge)
         finally:
@@ -219,21 +241,25 @@ class LanHandler(BaseHTTPRequestHandler):
         file = (PWA / name).resolve()
         if not file.is_relative_to(PWA):
             raise ApiError(404, "NOT_FOUND", "Unknown asset")
-        if file.relative_to(PWA).as_posix() in {"index.html", "chat.css", "chat.js", "login.js", "pairing.js", "media.js", "composer.js", "delivery.js", "groups.js", "group-invites.js", "social.js", "social.css", "privacy.js", "threads.js", "message-actions.js", "typing.js", "video-stream.js", "video-worker.js"}:
+        if file.relative_to(PWA).as_posix() in {"index.html", "chat.css", "chat.js", "login.js", "move.html", "move.js", "origin-guard.js", "pairing.js", "media.js", "composer.js", "delivery.js", "groups.js", "group-invites.js", "social.js", "social.css", "privacy.js", "threads.js", "message-actions.js", "typing.js", "video-stream.js", "video-worker.js"}:
             file = LAN_WEB / file.name
-        if file.suffix not in {".js", ".css", ".png", ".json"} and file != LAN_WEB / "index.html":
+        if file.suffix not in {".js", ".css", ".png", ".json"} and file not in (LAN_WEB / "index.html", LAN_WEB / "move.html"):
             raise ApiError(404, "NOT_FOUND", "Unknown asset")
         if not file.is_file():
             raise ApiError(404, "NOT_FOUND", "Unknown asset")
         data = file.read_bytes()
-        if file == LAN_WEB / "index.html":
+        if identity and file in (LAN_WEB / "index.html", LAN_WEB / "move.html"):
             user, device = identity
             epoch = self.server.relay.store.group_heads.epoch()
-            meta = f'<meta name="ecnu-lan-device" data-user="{user}" data-device="{device}" data-group-epoch="{epoch}">'
+            sites = ""
+            if self.server.site_origin != self.server.legacy_origin:
+                sites = (f' data-site-origin="{self.server.site_origin}"'
+                         f' data-legacy-origins="{" ".join(self.server.legacy_origins)}"')
+            meta = f'<meta name="ecnu-lan-device" data-user="{user}" data-device="{device}" data-group-epoch="{epoch}"{sites}>'
             data = data.replace(b"</head>", meta.encode() + b"</head>")
         self.reply(200, data, mimetypes.guess_type(name)[0] or "application/octet-stream")
 
-    def api(self, path, identity):
+    def api(self, path, identity, access):
         user, device = identity
         address = user + ":" + device
         relay = self.server.relay
@@ -320,7 +346,7 @@ class LanHandler(BaseHTTPRequestHandler):
             if path.path == "/v1/devices/register":
                 if (body.get("username"), body.get("device")) != identity:
                     raise ApiError(403, "WRONG_DEVICE", "Registration belongs to a different device")
-                pub = self.server.auth.public_key(device)
+                pub = self.server.auth.public_key(access, device)
                 bundle = body.get("public_keys")
                 if not pub or body.get("identity_key") != pub or not isinstance(bundle, dict) or bundle.get("ik_sign_pub") != pub:
                     raise ApiError(403, "DEVICE_KEY_MISMATCH", "Use the identity that signed in")
@@ -377,30 +403,82 @@ def lock_host_state(state, *, exclusive=False):
 
 
 class LanServer(ThreadingHTTPServer):
+    # Finish requests on the old interface before closing its mailbox or
+    # releasing the maintenance lock during an address change.
+    daemon_threads = False
+
     def server_close(self):
         try:
             super().server_close()
         finally:
+            if getattr(self, "relay", None):
+                self.relay.store.conn.close()
             if getattr(self, "state_lock", None):
                 self.state_lock.close()
                 self.state_lock = None
 
 
-def make_server(host, port, state):
-    ip = ipaddress.IPv4Address(host)
-    if not any(ip in net for net in PRIVATE_NETWORKS):
-        raise ValueError("Choose the host's private Wi-Fi IPv4 address")
-    devices = Devices(state)
+def tls_context(state, host):
     ca, certificate, key = certificates(state, host)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(certificate, key)
+    return ca, context
+
+
+def site_authority(host, port):
+    return host if port == 443 else f"{host}:{port}"
+
+
+def known_ip_origins(state, port):
+    origins = []
+    for directory in state.iterdir():
+        try:
+            ip = ipaddress.IPv4Address(directory.name)
+        except ValueError:
+            continue
+        if (any(ip in network for network in PRIVATE_NETWORKS)
+                and (directory / "ECNUchat-LAN.cer").is_file() and (directory / "server.pem").is_file()):
+            origins.append("https://" + site_authority(str(ip), port))
+    return tuple(sorted(origins))
+
+
+def make_server(host, port, state, *, site_name=None):
+    ip = ipaddress.IPv4Address(host)
+    if not any(ip in net for net in PRIVATE_NETWORKS):
+        raise ValueError("Choose the host's private Wi-Fi IPv4 address")
+    if site_name is not None and not is_site_name(site_name):
+        raise ValueError("Choose one lowercase DNS label followed by .local")
+    host = str(ip)
+    devices = Devices(state)
+    ca, context = tls_context(state, host)
+    named_context = context
+    if site_name:
+        ca, named_context = tls_context(state, site_name)
+
+        def select_certificate(connection, name, initial_context):
+            if name == site_name:
+                connection.context = named_context
+            elif name not in (None, host):
+                return ssl.ALERT_DESCRIPTION_UNRECOGNIZED_NAME
+
+        context.sni_callback = select_certificate
     server = LanServer((host, port), LanHandler)
     try:
         server.state_lock = lock_host_state(state)
-        server.authority = f"{host}:{server.server_port}"
+        port = server.server_port
+        server.legacy_authority = site_authority(host, port)
+        server.authority = site_authority(site_name or host, port)
+        server.legacy_origin = "https://" + server.legacy_authority
+        server.site_origin = "https://" + server.authority
+        server.fixed_ca_der = ca.read_bytes() if site_name else None
+        server.sites = {server.legacy_authority: (context, server.legacy_origin),
+                        server.authority: (named_context, server.site_origin)}
+        if port == 443:
+            server.sites.update({name + ":443": rule for name, rule in server.sites.items()})
+        server.legacy_origins = known_ip_origins(state, port) if site_name else ()
         server.devices = devices
-        server.auth = BrowserAuth(devices.path, server.authority)
+        server.auth = BrowserAuth(devices.path, server.legacy_origin, port)
         server.relay = Relay(LanMailbox(str(state / "mailbox.sqlite3")))
         server.typing = Typing(server.relay.store)
         server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
@@ -423,8 +501,11 @@ def main():
     invite.add_argument("--choose-password", action="store_true", help="prompt for your own device password")
     for name in ("serve", "stop"):
         command = commands.add_parser(name)
-        command.add_argument("--host", required=True, type=ipaddress.IPv4Address)
+        command.add_argument("--host", required=name == "serve", type=ipaddress.IPv4Address)
         command.add_argument("--port", type=int, default=8443)
+        command.add_argument("--site-name", help="fixed HTTPS hostname, such as study-room.local")
+        if name == "serve":
+            command.add_argument("--interface", type=int, help="track address changes on this adapter index")
     args = parser.parse_args()
     if args.command == "reset-groups":
         mailbox = args.state / "mailbox.sqlite3"
@@ -447,23 +528,50 @@ def main():
         if chosen is None:
             print(f"Password: {password}")
         return
-    host = str(args.host)
-    stop_file = args.state / host / f"stop-{args.port}"
+    if args.site_name is not None and not is_site_name(args.site_name):
+        parser.error("Choose one lowercase DNS label followed by .local")
+    if not args.host and not args.site_name:
+        parser.error("Choose --host or --site-name")
+    stop_name = f"stop-{args.port}"
     if args.command == "stop":
-        stop_file.touch()
+        folder = certificate_directory(args.state, args.site_name or str(args.host))
+        if not folder.is_dir():
+            parser.error("No LAN host state at " + str(folder))
+        (folder / stop_name).touch()
         return
-    server, ca = make_server(host, args.port, args.state)
-    stop_file.unlink(missing_ok=True)
-    print(f"https://{server.authority}/\nCertificate: {ca}\nSHA-256: {hashlib.sha256(ca.read_bytes()).hexdigest()}", flush=True)
-    with server:
-        try:
+    if args.interface is not None and (not args.site_name or args.interface < 1):
+        parser.error("--interface requires a positive adapter index and --site-name")
+    host = str(args.host)
+    named_stop = (certificate_directory(args.state, args.site_name) / stop_name) if args.site_name else None
+    ip_stop = args.state / host / stop_name
+    ip_stop.unlink(missing_ok=True)
+    if named_stop:
+        named_stop.unlink(missing_ok=True)
+
+    @contextmanager
+    def open_server(address):
+        server, ca = make_server(address, args.port, args.state, site_name=args.site_name)
+        with server:
+            print(f"{server.site_origin}/\nCertificate: {ca}\nSHA-256: {hashlib.sha256(ca.read_bytes()).hexdigest()}", flush=True)
+            yield server
+
+    def stop_requested(address):
+        for path in (args.state / address / stop_name, named_stop):
+            if path and path.exists():
+                path.unlink(missing_ok=True)
+                return True
+        return False
+
+    if args.site_name:
+        serve_site(args.site_name, host, args.interface, open_server, stop_requested)
+    else:
+        with open_server(host) as server:
             server.timeout = 0.5
-            while not stop_file.exists():
-                server.handle_request()
-        except KeyboardInterrupt:
-            pass
-        finally:
-            stop_file.unlink(missing_ok=True)
+            try:
+                while not stop_requested(host):
+                    server.handle_request()
+            except KeyboardInterrupt:
+                pass
 
 
 if __name__ == "__main__":

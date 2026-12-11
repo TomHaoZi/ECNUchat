@@ -3,7 +3,8 @@
 const lanDelivery = (() => {
   let lastRaw, changesQueued = false, calls;
   function remember(raw) { lastRaw = raw; }
-  function lock(name, run) {
+  async function lock(name, run) {
+    await lanOriginGuard.ready;
     return navigator.locks ? navigator.locks.request(STORE_KEY + '-' + name, run) : run();
   }
   function synchronize() {

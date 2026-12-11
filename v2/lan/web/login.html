@@ -13,6 +13,9 @@
     <form id="login-form">
       <span class="logo" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M22 2 11 13M22 2 15 22l-4-9L2 9l20-7z"/></svg></span>
       <h1>基于ECDH与AES-GCM的<br>端到端加密聊天室</h1>
+      <a id="stable-site" class="help-link" hidden></a>
+      <a id="stable-ca" class="help-link" href="/fixed-ca.cer" download="ECNUchat-LAN.cer" hidden>下载固定网址的公开 CA 证书</a>
+      <a id="resume-move" class="help-link" href="/move.html" hidden>继续上次设备迁移</a>
       <label for="login-user">用户名</label>
       <input id="login-user" autocomplete="username" autocapitalize="none" spellcheck="false" required maxlength="20">
       <label for="login-password">密码</label>
@@ -29,6 +32,6 @@
   </main>
   <script src="/vendor/nacl-fast.min.js"></script>
   <script src="/crypto.js"></script>
-  <script src="/login.js"></script>
+  <script src="/origin-guard.js"></script><script src="/login.js"></script>
 </body>
 </html>

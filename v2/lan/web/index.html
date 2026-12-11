@@ -9,7 +9,7 @@
   <link rel="stylesheet" href="/chat.css">
   <link rel="stylesheet" href="/social.css">
 </head>
-<body>
+<body inert>
   <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
     <symbol id="i-contacts" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v2"/><circle cx="9.5" cy="7" r="3"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a3 3 0 0 1 0 5.75"/></symbol>
     <symbol id="i-moments" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2"/><circle cx="12" cy="12" r="3.2"/><path d="M8 5.2 9.2 3h5.6L16 5.2"/></symbol>
@@ -64,6 +64,7 @@
         <h3>主题</h3>
         <div id="themes"><button data-theme="telegram">夜间</button><button data-theme="wechat">微信</button><button data-theme="telegram_light">日间</button></div>
         <button class="menu-item" id="fetch-inbox">收取消息</button>
+        <a class="help-link" id="move-device" hidden href="/move.html">把本机聊天迁到固定网址</a>
         <a class="help-link" href="/help" target="_blank" rel="noopener">网页版使用说明</a>
         <button class="menu-item logout">退出登录</button>
         <details><summary>本机身份指纹</summary><p id="profile"></p><p>密钥保存在此浏览器中。清除网站数据会移除本机身份。</p></details>
@@ -234,6 +235,7 @@
     <button id="refresh-people" class="link">刷新联系人</button><output role="status"></output>
   </dialog>
   <output id="status" role="status"></output>
+  <script src="/origin-guard.js"></script>
   <script src="/social.js"></script>
   <script src="/threads.js"></script>
   <script src="/vendor/nacl-fast.min.js"></script>

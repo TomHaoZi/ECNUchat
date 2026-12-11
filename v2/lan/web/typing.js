@@ -33,8 +33,8 @@ const lanTyping = (() => {
     keys.set(address,{pin,key});
     return key;
   }
-  function payload(from,to,code,at) {
-    return JSON.stringify(['ECNUchat typing v1',location.origin,from,to,code,at]);
+  function payload(from,to,code,at,origin=lanSiteOrigin) {
+    return JSON.stringify(['ECNUchat typing v1',origin,from,to,code,at]);
   }
   async function seal(to,code) {
     const key = await sharedKey(to);
@@ -83,10 +83,10 @@ const lanTyping = (() => {
     const plain = nacl.box.open.after(bytes.subarray(24),bytes.subarray(0,24),key);
     if (!plain) return;
     const raw = new TextDecoder().decode(plain);
-    const [, , , , code,at] = JSON.parse(raw);
+    const [,origin,,,code,at] = JSON.parse(raw);
     if (!Number.isSafeInteger(at) || Math.abs(Date.now()-at) > 30000 ||
         typeof code !== 'string' || !/^[dtg][a-f0-9]{32}$/.test(code) ||
-        raw !== payload(hint.from,meAddress(),code,at)) return;
+        !lanSignatureOrigins.includes(origin) || raw !== payload(hint.from,meAddress(),code,at,origin)) return;
     return {from:hint.from,code,until:arrived+hint.ms};
   }
   function render(f) {

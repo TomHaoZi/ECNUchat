@@ -42,8 +42,8 @@ const lanPairing = (() => {
     for (const k of candidates) if (!keep.has(k.slice(prefix.length))) localStorage.removeItem(k);
   }
   const identityFields = p => [p.username, p.device, p.fingerprint];
-  function binding(id, code, role, from, to) {
-    return utf8.encode(JSON.stringify(['ECNUchat sealed pairing v1', location.origin, id, code, role,
+  function binding(id, code, role, from, to, origin=lanSiteOrigin) {
+    return utf8.encode(JSON.stringify(['ECNUchat sealed pairing v1', origin, id, code, role,
       identityFields(from), identityFields(to)]));
   }
   async function verifiedBundle(peer) {
@@ -59,22 +59,24 @@ const lanPairing = (() => {
     const cipher = nacl.box(signed, nonce, recipient.spk_pub, ephemeral.secretKey);
     return encode(new Uint8Array([...ephemeral.publicKey, ...nonce, ...cipher]));
   }
-  function verifySeal(proof, expected, sender) {
+  function verifySeal(proof, sender, id, code, role, from, to) {
     const bytes = decode(proof);
     const signed = nacl.box.open(bytes.slice(56), bytes.slice(32,56), bytes.slice(0,32), myIdentity().spk.secretKey);
     const actual = signed && nacl.sign.open(signed, sender.ik_sign_pub);
-    if (!actual || !nacl.verify(actual, expected)) throw new Error('邀请签名或密文核验失败。');
+    const origin = actual && lanSignatureOrigins.find(site => nacl.verify(actual,binding(id,code,role,from,to,site)));
+    if (!origin) throw new Error('邀请签名或密文核验失败。');
+    return origin;
   }
   async function claim(code) {
     const id = await identifier(code);
     const offer = await post('resolve', {id});
     const peer = offer.peer;
     const bundle = await verifiedBundle(peer);
-    verifySeal(peer.proof, binding(id, code, 'owner', peer, state.profile), bundle);
+    const origin = verifySeal(peer.proof,bundle,id,code,'owner',peer,state.profile);
     let entry = loadEntry(id);
     if (!entry) {
       entry = {role:'guest', code, peer:identityFields(peer), createdAt:Date.now(),
-        proof:seal(binding(id, code, 'guest', state.profile, peer), bundle)};
+        proof:seal(binding(id, code, 'guest', state.profile, peer, origin), bundle)};
       storeEntry(id, entry);
     }
     if (entry.role !== 'guest' || JSON.stringify(entry.peer) !== JSON.stringify(identityFields(peer))) {
@@ -101,7 +103,7 @@ const lanPairing = (() => {
         !/^[A-Za-z0-9_-]{180,1800}$/.test(peer.proof) ||
         JSON.stringify(entry.peer) !== JSON.stringify(identityFields(peer))) throw new Error('邀请记录无法核验，请重新配对。');
     const other = entry.role === 'owner' ? 'guest' : 'owner';
-    verifySeal(peer.proof, binding(event.id, entry.code, other, peer, state.profile), await verifiedBundle(peer));
+    verifySeal(peer.proof,await verifiedBundle(peer),event.id,entry.code,other,peer,state.profile);
     if (!entry.applied) {
       await verifyDevice(peer);
       // Save the pin before releasing any mail. An interrupted ACK can be

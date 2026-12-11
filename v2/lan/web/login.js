@@ -6,6 +6,27 @@
   const submit = el('submit-login'), toggle = el('toggle-signup'), status = el('login-status');
   let signup = false;
 
+  async function showStableSite() {
+    const response = await fetch('/lan-site.json',{cache:'no-store'});
+    if (!response.ok) return;
+    const site = await response.json();
+    if (site.legacy_origin !== location.origin || site.origin === location.origin) return;
+    const target = new URL(site.origin);
+    if (target.origin !== site.origin || target.protocol !== 'https:' || target.port !== location.port ||
+        !/^[a-z0-9-]+\.local$/.test(target.hostname)) return;
+    const link = el('stable-site');
+    link.href = target.origin+'/';
+    link.textContent = '日常登录请收藏固定网址 '+target.host+'。已有旧账号可先在本页登录并迁移。';
+    link.hidden = false;
+    el('stable-ca').hidden = false;
+  }
+  showStableSite().catch(() => {});
+  el('resume-move').hidden = !Object.keys(localStorage).some(k => {
+    if (!/^ecnu-chat-v2-lan-dev-[a-f0-9]{16}-move$/.test(k)) return false;
+    try { return ['sourceSealed','destSealed','copying','prepared'].includes(JSON.parse(localStorage.getItem(k))?.phase); }
+    catch { return false; }
+  });
+
   function setMode(register) {
     signup = register;
     confirm.hidden = confirm.labels[0].hidden = el('signup-hint').hidden = !register;
@@ -24,7 +45,8 @@
     INVALID_SIGNUP: '请检查用户名和密码长度。',
     INVALID_CREDENTIALS: '请输入有效的用户名和密码。',
     TOO_MANY_ATTEMPTS: '操作较频繁，请稍后再试。',
-    DEVICE_KEY_MISMATCH: '设备密钥不匹配，请使用原来的浏览器登录。',
+    DEVICE_MOVED: '这台设备已迁到固定网址，请用同一浏览器打开固定网址登录。',
+    DEVICE_KEY_MISMATCH: '当前设备密钥与账号绑定的密钥不符。请用原浏览器打开原网址，并保留站点数据。',
     DEVICE_REVOKED: '这台设备已被移除，请联系主机为新设备签发凭据。',
     EXPIRED_CHALLENGE: '本次登录已过期，请重新登录。'
   };
@@ -47,7 +69,11 @@
     const pendingPrefix = storageKey + '-enrolling-';
     let profile = saved.profile || (publicKey && JSON.parse(localStorage.getItem(pendingPrefix + publicKey)));
     if (publicKey && !profile) {
-      throw new Error('此账号已绑定另一浏览器的设备密钥。请用原浏览器登录，或让主机为新设备签发独立凭据。');
+      const configured = await lanOriginGuard.site().catch(() => null);
+      if (configured?.origin === location.origin) {
+        throw new Error('密码已通过。请用原浏览器打开保存聊天记录的旧网址，登录后从“设置”选择“把本机聊天迁到固定网址”。');
+      }
+      throw new Error('密码已通过。当前网址在此浏览器中找不到原设备密钥。同一手机换网址或使用无痕模式也会出现这个提示。请保留站点数据，用原浏览器打开原网址。若要在此网址继续用原用户名，可请主机为它签发新的设备凭据。');
     }
     if (!profile) {
       const id = ECNUcrypto.generateIdentity(username);
@@ -89,8 +115,9 @@
       const data = await post(signup ? 'register' : 'login', {username, password: password.value});
       setMode(false); // Registration succeeded. A retry uses the same credential and identity.
       status.textContent = '正在验证本机身份…';
-      if (navigator.locks) await navigator.locks.request('ecnu-login-' + data.device, () => prove(data, username));
-      else await prove(data, username);
+      await lanOriginGuard.shared(data.device, () => navigator.locks
+        ? navigator.locks.request('ecnu-login-' + data.device, () => prove(data, username))
+        : prove(data, username));
       password.value = '';
       localStorage.setItem('ecnu-lan-login-change', crypto.randomUUID());
       location.replace('/');

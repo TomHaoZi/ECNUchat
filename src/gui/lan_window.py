@@ -14,6 +14,8 @@ from PySide6.QtWebEngineCore import (QWebEngineFileSystemAccessRequest, QWebEngi
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
                                QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton)
+from v2.lan.discovery import is_site_name
+from v2.lan.tls import certificate_directory
 
 PRIVATE_NETWORKS = tuple(map(ipaddress.IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8")))
 
@@ -23,16 +25,18 @@ def lan_origin(value: str) -> str:
     if (parts.scheme != "https" or parts.username is not None or parts.password is not None
             or parts.path not in ("", "/") or parts.query or parts.fragment):
         raise ValueError("请输入局域网主机提供的完整 HTTPS 地址")
+    host = parts.hostname or ""
     try:
-        ip = ipaddress.IPv4Address(parts.hostname or "")
         port = 443 if parts.port is None else parts.port
         if port == 0:
             raise ValueError("Invalid HTTPS port")
+        if not is_site_name(host):
+            ip = ipaddress.IPv4Address(host)
+            if not any(ip in net for net in PRIVATE_NETWORKS):
+                raise ValueError("Outside the LAN")
     except ValueError:
-        raise ValueError("请检查主机的 IPv4 地址和端口") from None
-    if not any(ip in net for net in PRIVATE_NETWORKS):
-        raise ValueError("请输入同一 Wi-Fi 或热点内的主机地址")
-    return f"https://{ip}" + (f":{port}" if port != 443 else "")
+        raise ValueError("请检查主机的 .local 名称或局域网 IPv4 地址及端口") from None
+    return f"https://{host}" + (f":{port}" if port != 443 else "")
 
 
 def state_dir() -> Path:
@@ -43,14 +47,15 @@ def choose_host(parent):
     settings = QSettings()
     previous = settings.value("lan/address", "", str)
     if not previous:
-        addresses = list(state_dir().glob("*/ECNUchat-LAN.cer"))
+        addresses = list(state_dir().glob("site-*.local/ECNUchat-LAN.cer")) or list(state_dir().glob("*/ECNUchat-LAN.cer"))
         if len(addresses) == 1:
-            previous = "https://" + addresses[0].parent.name + ":8443"
+            host = addresses[0].parent.name.removeprefix("site-")
+            previous = f"https://{host}:8443"
     dlg = QDialog(parent)
     dlg.setWindowTitle("加入局域网聊天")
     form = QFormLayout(dlg)
     url = QLineEdit(previous)
-    url.setPlaceholderText("https://192.168.0.105:8443")
+    url.setPlaceholderText("https://ecnuchat-studio-pc.local:8443")
     cert = QLineEdit(settings.value("lan/cert/" + previous, "", str))
     url.textEdited.connect(lambda value: cert.setText(settings.value("lan/cert/" + value.strip(), "", str)))
     cert.setPlaceholderText("已在系统中信任时可留空")
@@ -115,7 +120,8 @@ class LanWindow(QMainWindow):
         builder.setPersistentStoragePath(str(directory))
         builder.setHttpCacheType(QWebEngineProfile.HttpCacheType.MemoryHttpCache)
         builder.setPersistentPermissionsPolicy(QWebEngineProfile.PersistentPermissionsPolicy.AskEveryTime)
-        local_ca = state_dir() / QUrl(origin).host() / "ECNUchat-LAN.cer"
+        host = QUrl(origin).host()
+        local_ca = certificate_directory(state_dir(), host) / "ECNUchat-LAN.cer"
         ca = ca or (local_ca if local_ca.is_file() else None)
         if ca:
             data = ca.read_bytes()

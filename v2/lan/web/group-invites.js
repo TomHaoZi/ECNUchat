@@ -37,8 +37,8 @@ const lanGroupInvites = (() => {
     return root && i.gid === root.id && i.title === root.title &&
       i.owner === root.signer+':'+root.device && i.ownerKey === root.publicKey;
   }
-  function acceptance(i,at) {
-    return encoder.encode(JSON.stringify(['ECNUchat LAN accept invitation v2',location.origin,...fields(i),at]));
+  function acceptance(i,at,origin=lanSiteOrigin) {
+    return encoder.encode(JSON.stringify(['ECNUchat LAN accept invitation v2',origin,...fields(i),at]));
   }
   async function verifyAdmission(proof,root,guest) {
     const i = proof?.invite;
@@ -48,8 +48,11 @@ const lanGroupInvites = (() => {
       throw Error('缺少有效的入群同意凭证');
     }
     const key = unb64(proof.key);
+    const signature = unb64(proof.signature);
     if (await ECNUcrypto.fingerprintOf(key) !== i.pin ||
-        !nacl.sign.detached.verify(acceptance(i,proof.at),unb64(proof.signature),key)) throw Error('入群同意签名无效');
+        !lanSignatureOrigins.some(origin => nacl.sign.detached.verify(acceptance(i,proof.at,origin),signature,key))) {
+      throw Error('入群同意签名无效');
+    }
     let pin = fingerprint(guest,i.device);
     if (guest === state.profile.username) {
       if (i.device === state.profile.device) pin = state.profile.fingerprint;

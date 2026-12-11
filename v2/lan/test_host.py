@@ -32,6 +32,57 @@ def lan(tmp_path):
         server.relay.store.conn.close()
 
 
+def test_same_phone_changes_lan_address(lan, tmp_path):
+    pw = pytest.importorskip("playwright.sync_api")
+    from v2.tests.test_voice_browser import find_browser
+
+    original, ca = lan
+    campus, campus_ca = make_server("127.0.0.2", 0, tmp_path)
+    worker = threading.Thread(target=campus.serve_forever, daemon=True)
+    worker.start()
+    try:
+        pins = []
+        for path in (ca, campus_ca):
+            cert = x509.load_pem_x509_certificate(path.with_name("server.pem").read_bytes())
+            spki = cert.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+            pins.append(base64.b64encode(hashlib.sha256(spki).digest()).decode())
+        device, password = original.devices.issue("student")
+        with pw.sync_playwright() as p:
+            browser = p.chromium.launch(executable_path=find_browser(), args=[
+                "--no-proxy-server", "--ignore-certificate-errors-spki-list=" + ",".join(pins)])
+            phone = browser.new_page(viewport={"width": 390, "height": 844})
+
+            def login(host):
+                phone.goto("https://" + host.authority)
+                phone.locator("#login-user").fill("student")
+                phone.locator("#login-password").fill(password)
+                phone.locator("#submit-login").click()
+
+            login(original)
+            phone.locator("#new-chat").wait_for()
+            fingerprint = phone.evaluate("state.profile.fingerprint")
+            phone.locator("#open-menu").click()
+            phone.get_by_role("button", name="设置", exact=True).click()
+            phone.get_by_role("button", name="退出登录").click()
+            phone.locator("#submit-login").wait_for()
+
+            login(campus)
+            pw.expect(phone.locator("#login-status")).to_contain_text("密码已通过")
+            pw.expect(phone.locator("#login-status")).to_contain_text("原网址")
+            assert phone.evaluate("key => localStorage.getItem(key)", "ecnu-chat-v2-lan-" + device) is None
+            assert phone.context.cookies("https://" + campus.authority) == []
+
+            login(original)
+            phone.locator("#new-chat").wait_for()
+            assert phone.evaluate("[state.profile.device,state.profile.fingerprint]") == [device, fingerprint]
+            browser.close()
+    finally:
+        campus.shutdown()
+        worker.join()
+        campus.server_close()
+        campus.relay.store.conn.close()
+
+
 def test_authenticated_mailboxes(lan):
     server, ca = lan
     host, port = server.server_address

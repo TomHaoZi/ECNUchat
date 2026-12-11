@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ECNUchat · 迁移本机聊天</title>
+  <link rel="stylesheet" href="/chat.css">
+</head>
+<body>
+  <main id="activation"><section class="move-card">
+    <h1>迁移本机聊天</h1>
+    <p id="move-context"></p>
+    <label for="move-choice" hidden>设备账号</label><select id="move-choice" hidden></select>
+    <button class="primary" id="move-open" hidden>打开固定网址并迁移</button>
+    <form id="move-form" hidden>
+      <label for="move-user">原账号</label><input id="move-user" autocomplete="username" readonly>
+      <label for="move-password">原账号密码</label><input id="move-password" type="password" autocomplete="current-password" required>
+      <button class="primary" id="move-submit">验证并继续迁移</button>
+    </form>
+    <p id="move-status" role="status" aria-live="polite"></p>
+    <a class="help-link" href="/" id="move-home">返回聊天</a>
+  </section></main>
+  <script src="/vendor/nacl-fast.min.js"></script><script src="/crypto.js"></script>
+  <script src="/origin-guard.js"></script><script src="/move.js"></script>
+</body>
+</html>

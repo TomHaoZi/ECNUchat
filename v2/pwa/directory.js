@@ -6,7 +6,10 @@ function directoryCacheEnabled() {
   return !!lanProfile || (params.get('dircache') !== '0' && isLocalRelay());
 }
 function directoryScope() {
-  return JSON.stringify([relayBase(), meAddress(), state.profile.fingerprint]);
+  // Preserve the storage namespace of pins and ratchets moved from the old
+  // IP. Network requests still use the current, authenticated relay URL.
+  const origin = (lanProfile && state.lanOriginMoveSource) || relayBase();
+  return JSON.stringify([origin, meAddress(), state.profile.fingerprint]);
 }
 function assertLocalScope(scope) {
   if (!state.profile || state.mode !== 'relay' || directoryScope() !== scope) {
@@ -61,14 +64,15 @@ async function readFriendDirectory(friend, invite) {
   // requires the matching invite again, even if the device ID is reused.
   const pins = oldPins.filter(pin =>
     entries.some(row => row.device === pin.device && row.fingerprint === pin.fingerprint));
-  const firstInvite = !friend.pinScope && (!friend.relay || friend.relay.replace(/\/+$/, '') === base);
+  const savedAtSource = lanProfile && state.lanOriginMoveSource && friend.relay?.replace(/\/+$/, '') === state.lanOriginMoveSource;
+  const firstInvite = !friend.pinScope && (!friend.relay || friend.relay.replace(/\/+$/, '') === base || savedAtSource);
   const requested = invite || (firstInvite ? friend : null);
   let approved = false;
   if (requested) {
     const fingerprint = inviteFingerprint(requested.fingerprint);
     const matches = entries.filter(row => fingerprint && row.fingerprint === fingerprint &&
       (!requested.device || row.device === requested.device));
-    if (matches.length === 1 && (!requested.relay || requested.relay.replace(/\/+$/, '') === base)) {
+    if (matches.length === 1 && (!requested.relay || requested.relay.replace(/\/+$/, '') === base || (!invite && savedAtSource))) {
       const device = matches[0].device;
       if (!pins.some(p => p.device === device)) pins.push({device, fingerprint});
       approved = true;

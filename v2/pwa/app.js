@@ -50,6 +50,11 @@ var NS = params.get('profile') ? '-' + params.get('profile').replace(/[^A-Za-z0-
 // Only the authenticated LAN host supplies this element. Each issued login
 // has its own device and browser storage namespace on this origin.
 const lanProfile = document.querySelector('meta[name="ecnu-lan-device"]')?.dataset;
+const lanSiteOrigin = lanProfile?.siteOrigin || location.origin;
+// Only the authenticated host enumerates origins previously used by this
+// mailbox. Never extend the accepted signature contexts from a peer message.
+const lanSignatureOrigins = Array.from(new Set([lanSiteOrigin, location.origin,
+  ...(lanProfile?.legacyOrigins || '').split(' ').filter(Boolean)]));
 const lanGroupEpoch = Number(lanProfile?.groupEpoch || 0);
 const lanView = lanProfile && typeof lanChat !== 'undefined' ? lanChat : null;
 if (lanProfile) NS = '-lan-' + lanProfile.device;
@@ -61,7 +66,8 @@ var REAL_TAG = 'E2EE classical (X3DH + ratchet)';
 var HYBRID_TAG = 'E2EE hybrid (PQXDH + hybrid ratchet; ML-KEM-768)';
 
 var state = load();
-if (lanView) lanDelivery.remember(localStorage.getItem(STORE_KEY));
+const initialLanRaw = lanView ? localStorage.getItem(STORE_KEY) : null;
+if (lanView) lanDelivery.remember(initialLanRaw);
 if (lanProfile) { state.relayUrl = location.origin; state.mode = 'relay'; }
 const savedRelayUrl = state.relayUrl;
 function configuredRelayUrl(value) {
@@ -106,6 +112,7 @@ function load() {
   return { profile: null, friends: [], messages: [], seen: [], sessions: {}, relayUrl: 'http://127.0.0.1:8765', mode: 'relay' };
 }
 function persist() {
+  if (lanView && !lanOriginGuard.active) throw Error('设备状态尚未就绪。');
   const raw = JSON.stringify(state);
   try { localStorage.setItem(STORE_KEY,raw); }
   catch (cause) {
@@ -157,7 +164,8 @@ function sessionKey(peerAddress) { return directoryScope() + '/' + peerAddress; 
 // Old builds indexed sessions by peer alone. Adopt records once under the
 // saved local identity/relay; later profile and relay changes have distinct keys.
 if (state.profile) {
-  const legacyScope = JSON.stringify([(savedRelayUrl || '').replace(/\/+$/, ''), meAddress(), state.profile.fingerprint]);
+  const priorRelay = (lanProfile && state.lanOriginMoveSource) || savedRelayUrl || '';
+  const legacyScope = JSON.stringify([priorRelay.replace(/\/+$/, ''), meAddress(), state.profile.fingerprint]);
   for (const [key, record] of Object.entries(state.sessions)) {
     if (/^[\w.-]+:[\w.-]+$/.test(key) && record.localUser === state.profile.username) {
       state.sessions[legacyScope + '/' + key] ??= record;
@@ -411,6 +419,7 @@ window.addEventListener('pagehide', () => { if (voice) voice.hangup().catch(() =
 // ---- Real relay client (see ../relay/README.md) ----
 function relayBase() { return (configuredRelayUrl(state.relayUrl) || '').replace(/\/+$/, ''); }
 async function relayJson(path, opts, base = relayBase()) {
+  if (lanView) await lanOriginGuard.ready;
   if (lanView) opts = {...opts, headers: {...opts?.headers, 'X-ECNU-Device': lanProfile.device,
     'X-ECNU-Group-Epoch':String(lanGroupEpoch)}};
   let res;
@@ -1053,7 +1062,6 @@ $('fetch-inbox').addEventListener('click', fetchInbox);
 // PWA: register the app-shell-only service worker when served over http(s); file:// fails silently and is fine.
 if (!lanProfile && !window.ECNUDesktop && 'serviceWorker' in navigator) { navigator.serviceWorker.register('./sw.js').catch(function () {}); }
 if (state.profile) $('username').value = state.profile.username;
-if (lanView) lanDelivery.connectCalls();
 function startChat() {
   renderAll();
   setStatus(state.profile
@@ -1063,10 +1071,16 @@ function startChat() {
   if (lanView && state.profile?.lanRegistrationPending) $('register-form').requestSubmit();
   setInterval(function () { if (state.mode === 'relay' && state.profile && !state.profile.lanRegistrationPending) fetchInbox(); }, 5000);
 }
-if (lanView && (state.groupEpoch || 0) !== lanGroupEpoch) {
-  const startAfterReset = () => withRatchet(startChat).catch(error => {
-    setStatus('', '群聊记录清理未完成，将自动重试：'+error.message);
-    setTimeout(startAfterReset,5000);
-  });
-  startAfterReset();
+if (lanView) {
+  lanOriginGuard.ready.then(() => {
+    if (initialLanRaw !== localStorage.getItem(STORE_KEY)) { location.reload(); return; }
+    document.body.inert = false;
+    lanDelivery.connectCalls();
+    if ((state.groupEpoch || 0) === lanGroupEpoch) { startChat(); return; }
+    const startAfterReset = () => withRatchet(startChat).catch(error => {
+      setStatus('', '群聊记录清理未完成，将自动重试：'+error.message);
+      setTimeout(startAfterReset,5000);
+    });
+    startAfterReset();
+  }).catch(() => {});
 } else startChat();

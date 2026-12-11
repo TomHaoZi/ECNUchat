@@ -41,6 +41,8 @@ label,small { font-size: 13px; color: var(--sub); }
 .secondary { background: var(--input); }
 .link { color: var(--blue); }
 #activation { min-height: 100vh; min-height: 100dvh; display: grid; place-items: center; padding: 24px; }
+.move-card, #move-form { display: grid; gap: 12px; }
+.move-card { width: min(100%, 400px); overflow-wrap: anywhere; }
 #register-form,#login-form { width: min(320px,100%); display: grid; gap: 10px; }
 #login-form .show-password { display: flex; gap: 8px; align-items: center; }
 #login-form .show-password input { accent-color: var(--blue); width: 16px; height: 16px; }
