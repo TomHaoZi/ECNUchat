@@ -166,7 +166,8 @@ class ClientStore:
         self._key: bytes | None = None
         self.conn = sqlite3.connect(self.path)
         self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.execute("PRAGMA synchronous=NORMAL")
+        # 消息序号和一次性预密钥的变更需要随会话一起持久化。
+        self.conn.execute("PRAGMA synchronous=FULL")
         self._init()
 
     def _init(self) -> None:
@@ -278,7 +279,7 @@ class ClientStore:
         with self.conn:
             self.conn.execute("INSERT INTO meta(k, v) VALUES('salt', ?)", (salt,))
             self.conn.execute("INSERT INTO meta(k, v) VALUES('sealed_bodies', ?)", (b"1",))
-            self.save_identity(identity)
+            self._write_identity(identity)
 
     def unlock(self, password: str) -> IdentityKeys:
         row = self.conn.execute("SELECT v FROM meta WHERE k='salt'").fetchone()
@@ -297,12 +298,15 @@ class ClientStore:
         return self._key
 
     def save_identity(self, identity: IdentityKeys) -> None:
+        with self.conn:
+            self._write_identity(identity)
+
+    def _write_identity(self, identity: IdentityKeys) -> None:
         blob = encrypt_blob(self._require_key(), _identity_to_json(identity))
         self.conn.execute(
             "INSERT OR REPLACE INTO vault(name, blob) VALUES('identity', ?)",
             (blob,),
         )
-        self.conn.commit()
 
     def load_identity(self) -> IdentityKeys:
         row = self.conn.execute("SELECT blob FROM vault WHERE name='identity'").fetchone()
@@ -358,13 +362,18 @@ class ClientStore:
         with self.conn:
             self.conn.execute("DELETE FROM vault WHERE name='pending_pq_opks'")
 
-    def save_session(self, peer: str, state: RatchetState) -> None:
+    def save_session(
+        self, peer: str, state: RatchetState, *, identity: IdentityKeys | None = None
+    ) -> None:
+        """在同一事务内保存接收链和已消耗预密钥的身份记录。"""
         blob = encrypt_blob(self._require_key(), _state_to_json(state))
-        self.conn.execute(
-            "INSERT OR REPLACE INTO sessions(peer, blob) VALUES(?, ?)",
-            (peer, blob),
-        )
-        self.conn.commit()
+        with self.conn:
+            if identity is not None:
+                self._write_identity(identity)
+            self.conn.execute(
+                "INSERT OR REPLACE INTO sessions(peer, blob) VALUES(?, ?)",
+                (peer, blob),
+            )
 
     def save_session_with_outbox(
         self,

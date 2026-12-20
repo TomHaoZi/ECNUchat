@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 import time
 import uuid
 import sys
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -413,8 +414,36 @@ class ChatEngine:
 
     async def _flush_outbox(self, peer: str) -> None:
         pending_payload = self.store.load_outbox(peer)
-        if pending_payload is None:
-            return
+        if pending_payload is not None:
+            await self._transmit_outbox(peer, pending_payload)
+
+    def _stage_envelope(
+        self,
+        peer: str,
+        state: RatchetState,
+        inner: dict[str, Any],
+        *,
+        file_job: tuple[str, dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """发送链与可原样重发的信封一起落盘，成功后才更新内存。"""
+        if (state.local_user, state.remote_user) != (self.username, peer):
+            raise ProtocolError("发送会话与收发双方不一致")
+        candidate = RatchetState.from_record(state.to_record())
+        plaintext = json.dumps(inner, ensure_ascii=False, separators=(",", ":")).encode()
+        msg, message_key = encrypt(candidate, plaintext)
+        del message_key
+        payload = encode_ratchet_payload(
+            msg, x3dh=self.pending_x3dh.get(peer), group=inner.get("group"), kind=inner["kind"]
+        )
+        check_size(dumps({
+            "type": "envelope", "from": self.username, "to": peer,
+            "payload": payload, "request_id": "0" * 32,
+        }))
+        self.store.save_session_with_outbox(peer, candidate, payload, file_job=file_job)
+        self.sessions[peer] = candidate
+        return payload
+
+    async def _transmit_outbox(self, peer: str, pending_payload: dict[str, Any]) -> None:
         await self.request(
             {
                 "type": "envelope",
@@ -1084,10 +1113,12 @@ class ChatEngine:
         lock = self._peer_locks.setdefault(peer, asyncio.Lock())
         async with lock:
             await self._flush_outbox(peer)
-            prior = self.sessions[peer].to_record() if peer in self.sessions else None
+            established = peer in self.sessions
             state = await self._ensure_session_for_send(peer)
-            x3dh = self.pending_x3dh.get(peer)
-            inner = json.dumps(
+            prior = state.to_record() if established else None
+            payload = self._stage_envelope(
+                peer,
+                state,
                 {
                     "v": 1,
                     "text": "",
@@ -1096,29 +1127,17 @@ class ChatEngine:
                     "gstate": None,
                     "call": body,
                 },
-                ensure_ascii=False,
-                separators=(",", ":"),
-            ).encode("utf-8")
-            msg, message_key = encrypt(state, inner)
-            del message_key
-            payload = encode_ratchet_payload(msg, x3dh=x3dh, group=None, kind="call")
-            self.store.save_session_with_outbox(peer, state, payload)
+            )
+            staged = self.sessions[peer]
             try:
-                await self.request(
-                    {
-                        "type": "envelope",
-                        "from": self.username,
-                        "to": peer,
-                        "payload": payload,
-                    },
-                    "envelope_ok",
-                )
+                await self._transmit_outbox(peer, payload)
             except ProtocolError:
-                self._rollback_call_send(peer, prior)
+                # 等待中继回复时可能已收到新消息，不能退回旧会话。
+                if self.sessions.get(peer) is staged:
+                    self._rollback_call_send(peer, prior)
+                else:
+                    self.store.delete_outbox(peer)
                 raise
-            self.store.delete_outbox(peer)
-            if x3dh is not None:
-                self.pending_x3dh.pop(peer, None)
 
     async def _call_audio_pump(self) -> None:
         try:
@@ -1634,7 +1653,6 @@ class ChatEngine:
                 return
             await self._flush_outbox(peer)
             state = await self._ensure_session_for_send(peer)
-            x3dh = self.pending_x3dh.get(peer)
             inner_body: dict[str, Any] = {
                 "v": 1,
                 "text": record.get("caption") or "",
@@ -1655,42 +1673,16 @@ class ChatEngine:
             ).encode("utf-8")
             if len(inner) > 12 * 1024:
                 raise ProtocolError("附件说明过长")
-            msg, message_key = encrypt(state, inner)
-            del message_key
-            payload = encode_ratchet_payload(
-                msg, x3dh=x3dh, group=record.get("group"), kind="file"
-            )
-            check_size(
-                dumps(
-                    {
-                        "type": "envelope",
-                        "from": self.username,
-                        "to": peer,
-                        "payload": payload,
-                    }
-                )
-            )
             updated = dict(record)
             updated["enveloped"] = list(record.get("enveloped") or []) + [peer]
-            self.store.save_session_with_outbox(
+            payload = self._stage_envelope(
                 peer,
                 state,
-                payload,
+                inner_body,
                 file_job=(str(record["local_id"]), updated),
             )
             record["enveloped"] = updated["enveloped"]
-            await self.request(
-                {
-                    "type": "envelope",
-                    "from": self.username,
-                    "to": peer,
-                    "payload": payload,
-                },
-                "envelope_ok",
-            )
-            self.store.delete_outbox(peer)
-            if x3dh is not None:
-                self.pending_x3dh.pop(peer, None)
+            await self._transmit_outbox(peer, payload)
 
     async def _send_one(
         self,
@@ -1707,13 +1699,14 @@ class ChatEngine:
         async with lock:
             await self._flush_outbox(peer)
             state = await self._ensure_session_for_send(peer)
-            x3dh = self.pending_x3dh.get(peer)
             conv = (
                 f"group:{group}"
                 if group
                 else (f"dm:{peer}#{thread}" if thread else f"dm:{peer}")
             )
-            inner = json.dumps(
+            payload = self._stage_envelope(
+                peer,
+                state,
                 {
                     "v": 1,
                     "text": text,
@@ -1724,34 +1717,18 @@ class ChatEngine:
                     "thread_title": thread_title,
                     "privacy": self._privacy_level(conv),
                 },
-                ensure_ascii=False,
-                separators=(",", ":"),
-            ).encode("utf-8")
-            msg, _mk = encrypt(state, inner)
-            # 消息钥匙用后即弃：MK 不进棘轮状态，也不进日志。
-            # 这是 CRYPTO 2022 对称棘轮的一次性消息钥匙，不是把 MK 留到下一世代。
-            del _mk
-            payload = encode_ratchet_payload(msg, x3dh=x3dh, group=group, kind=kind)
-            # 先把推进后的加密状态和完全相同的信封原子落盘。崩溃后重发
-            # 同一信封，不会丢 X3DH 初始字段，也不会重复推进发送链。
-            self.store.save_session_with_outbox(peer, state, payload)
-            await self.request(
-                {
-                    "type": "envelope",
-                    "from": self.username,
-                    "to": peer,
-                    "payload": payload,
-                },
-                "envelope_ok",
             )
-            self.store.delete_outbox(peer)
-            if x3dh is not None:
-                self.pending_x3dh.pop(peer, None)
+            await self._transmit_outbox(peer, payload)
             return payload
 
     async def _on_envelope(self, env: dict[str, Any]) -> None:
         sender = env["from"]
         payload = env["payload"]
+        if (
+            env.get("to") != self.username or not isinstance(sender, str)
+            or not isinstance(payload, dict)
+        ):
+            return
         group = payload.get("group")
         try:
             text, verified_group, verified_kind, file_meta, extra = await self._decrypt_envelope(
@@ -2219,13 +2196,15 @@ class ChatEngine:
             )
             new_identity = True
         else:
-            state = self.sessions[sender]
+            # 路由、内层字段和密文都验证通过并保存后，才替换当前会话。
+            state = RatchetState.from_record(self.sessions[sender].to_record())
+            if (state.local_user, state.remote_user) != (self.username, sender):
+                raise ProtocolError("接收会话与收发双方不一致")
             if state.remote_pq_pk is None and ratchet_msg.pq_ct is not None:
                 # 旧会话收到带 PQ 的链：补拉对端 PQK 并固定，完成迁移。
                 state.remote_pq_pk = await self._upgrade_pq_key(sender)
                 if state.remote_pq_pk is None:
                     raise RatchetError("协议错误", "对端没有 PQK，无法迁移该会话")
-                self.store.save_session(sender, state)
         plaintext, mk = decrypt(
             state, ratchet_msg, pq_priv=self.identity.pq_priv
         )
@@ -2288,14 +2267,17 @@ class ChatEngine:
             AttachmentError,
         ) as exc:
             raise GCMError("GCM 失败：消息语义元数据不一致") from exc
+        identity = None
         if new_identity:
-            self.sessions[sender] = state
+            identity = deepcopy(self.identity)
             if consumed_opk is not None:
-                self.identity.take_opk(consumed_opk)
+                identity.take_opk(consumed_opk)
             if consumed_pq is not None:
-                self.identity.take_pq_opk(consumed_pq)
-            self.store.save_identity(self.identity)
-        self.store.save_session(sender, state)
+                identity.take_pq_opk(consumed_pq)
+        self.store.save_session(sender, state, identity=identity)
+        self.sessions[sender] = state
+        if identity is not None:
+            self.identity = identity
         if new_identity and (
             self.identity.needs_refill() or self.identity.needs_pq_refill()
         ):

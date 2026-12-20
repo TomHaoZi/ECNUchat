@@ -33,7 +33,7 @@ Signal Double Ratchet Algorithm*。对外介绍把这篇称作对双棘轮的通
 防止中间人剥掉 PQ 封装把棘轮降级回经典。旧会话没有 PQK 时会自动升级：
 客户端在收发前补拉对端 bundle，之后的链全部混入 PQ；升级前的旧消息仍是
 经典密文（记录后可用量子计算机打破），升级之后不再依赖 X25519 的
-抗量子性。MLKEM 不可用时整层退化为经典双棘轮。
+抗量子性。混合链需要换链时，若 ML-KEM 不可用则拒绝继续。
 
 安全边界：发送棘轮私钥 `dhs_priv` 必须留到收到对方下一把棘轮公钥。
 这个窗口里对同一方连续取走两次状态，可以拼出本轮已经发出的消息钥匙。
@@ -267,10 +267,14 @@ def init_sender(
     若已知 B 的 PQK 公钥，第一条发送链就混入一次新鲜 KEM 共享秘密，
     密文挂在 `dhs_pq_ct`，随这条链的每条消息外带。
     """
+    if (remote_pq_pk is not None and not MLKEM_SUPPORTED) or (
+        handshake_pq is not None and remote_pq_pk is None
+    ):
+        raise RatchetError("PQ 降级", "无法建立已选定的混合 PQ 发送链")
     dhs_priv, dhs_pub = generate_ratchet_keypair()
     dh_out = x25519_dh(dhs_priv, spk_pub_b)
     pq_ct = None
-    if remote_pq_pk is not None and MLKEM_SUPPORTED:
+    if remote_pq_pk is not None:
         kem_ss, pq_ct = encapsulate_mlkem(remote_pq_pk)
         rk, cks = kdf_rk_pq(sk, dh_out, kem_ss)
     else:
@@ -305,7 +309,12 @@ def init_receiver(
     第一条消息若带 PQ 封装，用本地 PQK 私钥解封后并入第一条接收链。
     """
     dh_out = x25519_dh(spk_priv_b, remote_dh_pub)
-    if pq_ct is not None and local_pq_priv is not None and MLKEM_SUPPORTED:
+    # 旧经典接收链可能已有供下次回复用的 PQ 公钥。仅新混合握手强制首包封装。
+    if handshake_pq is not None and (pq_ct is None or remote_pq_pk is None):
+        raise RatchetError("PQ 降级", "首条混合链缺少 PQ 封装")
+    if pq_ct is not None:
+        if local_pq_priv is None or not MLKEM_SUPPORTED:
+            raise RatchetError("协议错误", "本地无法处理 PQ 封装")
         try:
             kem_ss = decapsulate_mlkem(local_pq_priv, pq_ct)
         except ValueError as exc:
@@ -326,7 +335,7 @@ def init_receiver(
 
 
 def _prepare_sending_chain(state: RatchetState) -> None:
-    """第一次回复前的公钥棘轮：生成新的棘轮私钥，把接收链长度记入 PNs，换发送链。
+    """第一次回复前的公钥棘轮：生成新的棘轮私钥，把上一发送链长度记入 PNs，换发送链。
 
     新的 `dhs_priv` 从这里开始留在状态里，直到对方的下一把棘轮公钥触发
     `_dh_ratchet`。这就是 CRYPTO 2022 写出的那个双棘轮窗口。
@@ -335,10 +344,12 @@ def _prepare_sending_chain(state: RatchetState) -> None:
         return
     if state.dhr_pub is None:
         raise RatchetError("协议错误", "没有对端棘轮公钥，无法建立发送链")
-    state.pns = state.nr
+    if state.remote_pq_pk is not None and not MLKEM_SUPPORTED:
+        raise RatchetError("PQ 降级", "缺少 ML-KEM，无法生成 PQ 封装")
+    state.pns = state.ns
     state.dhs_priv, state.dhs_pub = generate_ratchet_keypair()
     dh_out = x25519_dh(state.dhs_priv, state.dhr_pub)
-    if state.remote_pq_pk is not None and MLKEM_SUPPORTED:
+    if state.remote_pq_pk is not None:
         kem_ss, pq_ct = encapsulate_mlkem(state.remote_pq_pk)
         state.rk, state.cks = kdf_rk_pq(state.rk, dh_out, kem_ss)
         state.dhs_pq_ct = pq_ct
@@ -386,7 +397,7 @@ def _dh_ratchet(
     state.pns = state.ns
     state.dhs_priv, state.dhs_pub = generate_ratchet_keypair()
     dh_send = x25519_dh(state.dhs_priv, remote_dh_pub)
-    if state.remote_pq_pk is not None and MLKEM_SUPPORTED:
+    if state.remote_pq_pk is not None:
         kem_ss, new_ct = encapsulate_mlkem(state.remote_pq_pk)
         state.rk, state.cks = kdf_rk_pq(state.rk, dh_send, kem_ss)
         state.dhs_pq_ct = new_ct
@@ -405,6 +416,8 @@ def encrypt(state: RatchetState, plaintext: bytes) -> tuple[RatchetMessage, byte
     """
     _prepare_sending_chain(state)
     assert state.cks is not None and state.dhs_pub is not None
+    if state.handshake_pq is not None and state.dhs_pq_ct is None:
+        raise RatchetError("PQ 降级", "混合发送链缺少 PQ 封装，已停止发送")
     new_ck, mk = kdf_ck(state.cks)
     state.cks = new_ck
     n = state.ns
@@ -492,6 +505,8 @@ def _decrypt_mutating(
     key = skipped_key(header.dh_pub, header.n)
     if key in state.seen:
         raise ReplayError()
+    if state.handshake_pq is not None and message.pq_ct is None:
+        raise RatchetError("PQ 降级", "混合链缺少 PQ 封装")
     if key in state.skipped:
         mk = state.skipped.pop(key)
         plaintext = _open(state, message, mk)
