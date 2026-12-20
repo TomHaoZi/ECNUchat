@@ -12,7 +12,7 @@ bundle=build/frozen/ECNUchat.app
 mkdir -p dist build
 python -m PyInstaller --noconfirm --clean --workpath build/pyinstaller --distpath build/frozen desktop/ECNUchat.spec
 /usr/bin/codesign --verify --deep --strict --verbose=1 "$bundle"
-/usr/bin/lipo -verify_arch "$arch" "$bundle/Contents/MacOS/ECNUchat"
+/usr/bin/lipo "$bundle/Contents/MacOS/ECNUchat" -verify_arch "$arch"
 python desktop/check_bundle.py "$bundle"
 
 stage="$(mktemp -d "$PWD/build/image.XXXXXX")"
