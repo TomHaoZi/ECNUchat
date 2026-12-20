@@ -1,159 +1,301 @@
-"""登录与本地保险库解锁。"""
-
+"""Qt-only onboarding. The operating system stores a device key, never a shared password."""
 from __future__ import annotations
 
-from PySide6.QtCore import QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPaintEvent
+from pathlib import Path
+import re
+
+from PySide6.QtCore import Qt, Signal, QRectF
+from PySide6.QtGui import QIcon, QPainter
+from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
-    QCheckBox,
-    QDialog,
-    QHBoxLayout,
-    QLabel,
-    QLineEdit,
-    QProgressBar,
-    QPushButton,
-    QSpinBox,
-    QVBoxLayout,
-    QWidget,
+    QApplication, QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit,
+    QProgressBar, QPushButton, QVBoxLayout, QWidget,
 )
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from src import PROJECT_NAME
+from src.desktop_profile import Profiles
 from src.gui.engine_worker import ConnectionConfig
-from src.gui.icons import paint_icon
+from src.gui.icons import icon
 from src.gui.theme import stylesheet
-from src.gui.widgets import ui_font
+from src.protocol import ProtocolError, validate_username
+
+MARK = Path(__file__).resolve().parents[2] / "prospectus" / "logo-mark.png"
 
 
-class _Logo(QWidget):
-    def __init__(self) -> None:
+class RiverView(QWidget):
+    """Scalable illustration kept out of the tab order on smaller screens."""
+    def __init__(self):
         super().__init__()
-        self.setFixedSize(72, 72)
+        self.art = QSvgRenderer(str(Path(__file__).with_name("assets") / "river.svg"), self)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(32, 30, 20, 0)
+        row.setSpacing(11)
+        brand = QLabel()
+        brand.setPixmap(QIcon(str(MARK)).pixmap(38, 38))
+        row.addWidget(brand, alignment=Qt.AlignmentFlag.AlignTop)
+        text = QLabel("ECNUchat")
+        text.setFixedHeight(38)
+        text.setObjectName("wordmark")
+        row.addWidget(text, 1, Qt.AlignmentFlag.AlignTop)
 
-    def paintEvent(self, _event: QPaintEvent) -> None:
+    def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#3390EC"))
-        painter.drawEllipse(0, 0, 72, 72)
-        paint_icon(painter, "send", QRectF(22, 22, 28, 28), "#FFFFFF", self.devicePixelRatioF())
+        scale = max(self.width() / 540, self.height() / 670)
+        w, h = 540 * scale, 670 * scale
+        self.art.render(painter, QRectF((self.width() - w) / 2, (self.height() - h) / 2, w, h))
+        painter.end()
 
 
 class LoginDialog(QDialog):
     connectRequested = Signal(object)
+    importRequested = Signal()
 
-    def __init__(self) -> None:
+    def __init__(self, profiles: Profiles | None = None, device: Ed25519PrivateKey | None = None):
         super().__init__()
-        self.setWindowTitle(PROJECT_NAME)
-        self.setMinimumSize(420, 560)
-        self.resize(480, 640)
-        self.setStyleSheet(stylesheet("telegram"))
-
-        root = QVBoxLayout(self)
+        self.profiles = profiles
+        self.device = device
+        self.names = profiles.accounts() if profiles else []
+        self.setWindowTitle(f"ECNUchat  ·  {PROJECT_NAME}")
+        self.setWindowIcon(QIcon(str(MARK)))
+        self.setMinimumSize(366, 524)
+        area = self.screen().availableGeometry()
+        self.resize(min(984, area.width() - 40), min(626, area.height() - 60))
+        self.setStyleSheet(stylesheet("telegram_light") + """
+            QDialog { background:#FFFFFF; }
+            QLabel#wordmark { color:#133358; font-weight:700; font-size:21px; }
+            QLabel#caption { color:#102644; font-weight:700; font-size:27px; }
+            QLabel#notice { color:#62768c; font-size:13px; }
+            QLabel#lead { color:#596f86; font-size:14px; }
+            QLineEdit, QComboBox {
+                background:#f7f9fc; color:#142942; border:1px solid #dbe4ee;
+                border-radius:10px; padding:5px 11px; font-size:14px;
+                placeholder-text-color:#728499; selection-background-color:#2470df; }
+            QLineEdit:focus, QComboBox:focus { background:#fafdff; border:1px solid #3580e7; }
+            QComboBox::drop-down { border:0; width:30px; }
+            QComboBox QAbstractItemView { background:white; border:1px solid #d9e2ee;
+                selection-background-color:#ebf3ff; selection-color:#1057b9; }
+            QLineEdit QToolButton { background:transparent; border:none; }
+            QPushButton#primary { background:#2566dc; color:#fff; border-radius:10px;
+                font-weight:600; font-size:15px; }
+            QPushButton#primary:hover { background:#1654c6; }
+            QPushButton#primary:pressed { background:#1446a0; }
+            QPushButton#primary:disabled { background:#b0c9ed; color:#f5f9ff; }
+            QPushButton#textlink { background: transparent; color:#1b5fc8; padding:3px 0;
+                font-size:14px; border:none; }
+            QPushButton#textlink:hover { background:#edf4ff; }
+            QPushButton:focus { border:2px solid #93bafe; }
+            QProgressBar { border:none; background:#e7f0fb; }
+            QProgressBar::chunk { background:#377de6; }
+        """)
+        root = QHBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
-        root.addStretch(1)
-        column = QWidget()
-        column.setFixedWidth(320)
-        card_layout = QVBoxLayout(column)
-        card_layout.setContentsMargins(0, 0, 0, 0)
-        card_layout.setSpacing(10)
+        root.setSpacing(0)
+        self.illustration = RiverView()
+        root.addWidget(self.illustration, 1)
+        form = QWidget()
+        form.setMinimumWidth(366)
+        root.addWidget(form, 1)
+        frame = QVBoxLayout(form)
+        frame.setContentsMargins(20, 12, 20, 12)
+        panel = QWidget()
+        panel.setFixedWidth(320)
+        body = QVBoxLayout(panel)
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(12)
+        center = Qt.AlignmentFlag.AlignCenter
 
-        card_layout.addWidget(_Logo(), alignment=Qt.AlignmentFlag.AlignHCenter)
+        def label(text, style):
+            w = QLabel(text)
+            w.setObjectName(style)
+            w.setTextFormat(Qt.TextFormat.PlainText)
+            w.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            w.setWordWrap(True)
+            body.addWidget(w)
+            return w
 
-        title = QLabel(PROJECT_NAME)
-        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        title.setWordWrap(True)
-        title.setObjectName("title")
-        from PySide6.QtGui import QFont
+        def edit(caption, secret=False, glyph="lock"):
+            w = QLineEdit()
+            w.setPlaceholderText(caption)
+            w.setAccessibleName(caption)
+            w.setFixedHeight(44)
+            prefix = w.addAction(icon(glyph, "#70839c", 17, self.devicePixelRatioF()),
+                                 QLineEdit.ActionPosition.LeadingPosition)
+            prefix.setEnabled(False)
+            if secret:
+                w.setEchoMode(QLineEdit.EchoMode.Password)
+            body.addWidget(w)
+            return w
 
-        title.setFont(ui_font(20, QFont.Weight.DemiBold))
-        card_layout.addWidget(title)
-        card_layout.addSpacing(12)
+        def button(text, primary=False):
+            w = QPushButton(text)
+            w.setObjectName("primary" if primary else "textlink")
+            w.setCursor(Qt.CursorShape.PointingHandCursor)
+            w.setAutoDefault(False)
+            w.setFixedHeight(46 if primary else 30)
+            return w
 
-        self.username = QLineEdit("alice")
-        self.username.setPlaceholderText("用户名")
-        self.username.setFixedHeight(42)
-        self.password = QLineEdit("password123")
-        self.password.setEchoMode(QLineEdit.EchoMode.Password)
-        self.password.setPlaceholderText("口令")
-        self.password.setFixedHeight(42)
-        self.host = QLineEdit("127.0.0.1")
-        self.host.setPlaceholderText("服务器")
-        self.host.setFixedHeight(42)
-        self.port = QSpinBox()
-        self.port.setRange(1, 65535)
-        self.port.setValue(8765)
-        self.port.setFixedHeight(42)
-        endpoint = QWidget()
-        endpoint_row = QHBoxLayout(endpoint)
-        endpoint_row.setContentsMargins(0, 0, 0, 0)
-        endpoint_row.setSpacing(8)
-        endpoint_row.addWidget(self.host, 1)
-        endpoint_row.addWidget(self.port)
-        self.show_password = QCheckBox("显示口令")
-        self.show_password.toggled.connect(
-            lambda checked: self.password.setEchoMode(
-                QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
-            )
-        )
-        card_layout.addWidget(self.username)
-        card_layout.addWidget(self.password)
-        card_layout.addWidget(self.show_password)
-        card_layout.addWidget(endpoint)
-
-        self.status = QLabel("")
-        self.status.setObjectName("secondary")
-        self.status.setWordWrap(True)
-        card_layout.addWidget(self.status)
+        self.brand = label("ECNUchat", "wordmark")
+        self.brand.hide()
+        self.caption = label("", "caption")
+        self.lead = label("", "lead")
+        body.addSpacing(12)
+        self.accounts = QComboBox()
+        self.accounts.setAccessibleName("选择本机账号")
+        for name in self.names:
+            self.accounts.addItem(icon("person", "#465e7a", 18, self.devicePixelRatioF()), name)
+        if len(self.names) > 1:
+            self.accounts.setToolTip("选择其他本机账号")
+            self.accounts.setStyleSheet("QComboBox::down-arrow { width: 0; height: 0; "
+                                        "border-left: 5px solid transparent; border-right: 5px solid transparent; "
+                                        "border-top: 6px solid #667b96; }")
+        self.accounts.setFixedHeight(44)
+        body.addWidget(self.accounts)
+        self.username = edit("用户名", glyph="person")
+        self.username.setMaxLength(20)
+        self.password = edit("本机口令", True)
+        self.confirm = edit("再次输入本机口令", True)
+        self.code = edit("24 位单次授权码", True, "key")
+        self.password.setMaxLength(128)
+        self.confirm.setMaxLength(128)
+        self.code.setMaxLength(48)
+        self.show_password = self.password.addAction(icon("eye", "#5e768e", 18, self.devicePixelRatioF()),
+                                                     QLineEdit.ActionPosition.TrailingPosition)
+        self.show_password.setCheckable(True)
+        self.show_password.setToolTip("显示口令")
+        self.show_password.toggled.connect(self._toggle_password)
+        body.addSpacing(5)
+        self.connect_button = button("", True)
+        body.addWidget(self.connect_button)
+        self.import_service = button("选择连接文件", True)
+        body.addWidget(self.import_service)
+        links = QHBoxLayout()
+        self.add_account = button("添加账号")
+        self.copy_device = button("复制设备标识")
+        links.addWidget(self.add_account)
+        links.addWidget(self.copy_device)
+        body.addLayout(links)
         self.progress = QProgressBar()
         self.progress.setRange(0, 0)
         self.progress.setTextVisible(False)
+        self.progress.setFixedHeight(3)
         self.progress.hide()
-        card_layout.addWidget(self.progress)
-        self.connect_button = QPushButton("登录")
-        self.connect_button.setObjectName("primary")
-        self.connect_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.connect_button.setFixedHeight(42)
+        body.addWidget(self.progress)
+        self.status = label("", "notice")
+        self.status.setMinimumHeight(42)
+        self.status.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+        frame.addWidget(panel, alignment=center)
+        self.import_service.clicked.connect(self.importRequested)
         self.connect_button.clicked.connect(self._submit)
-        card_layout.addWidget(self.connect_button)
-        self.password.returnPressed.connect(self._submit)
+        self.add_account.clicked.connect(lambda: self._mode(not self.creating))
+        self.copy_device.clicked.connect(self._copy_device)
         self.username.returnPressed.connect(self.password.setFocus)
-        row = QHBoxLayout()
-        row.addStretch(1)
-        row.addWidget(column)
-        row.addStretch(1)
-        root.addLayout(row)
-        root.addStretch(1)
+        self.password.returnPressed.connect(lambda: self.confirm.setFocus() if self.creating else self._submit())
+        self.confirm.returnPressed.connect(lambda: self.code.setFocus() if self.names else self._submit())
+        self.code.returnPressed.connect(self._submit)
+        self.accounts.currentIndexChanged.connect(lambda: self.password.clear())
+        self._mode(not self.names)
 
-    def paintEvent(self, event: QPaintEvent) -> None:
-        super().paintEvent(event)
-        painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor("#17212B"))
-        painter.end()
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        wide = self.width() >= 760
+        self.illustration.setVisible(wide)
+        self.brand.setVisible(not wide and self.height() >= 570)
 
-    def _submit(self) -> None:
-        username = self.username.text().strip()
-        password = self.password.text()
-        if not username or not password:
-            self.set_error("请输入用户名和本地口令")
+    def _toggle_password(self, visible):
+        self.show_password.setIcon(icon("eye-off" if visible else "eye", "#5e768e", 18, self.devicePixelRatioF()))
+        self.show_password.setToolTip("隐藏口令" if visible else "显示口令")
+        for field in (self.password, self.confirm):
+            field.setEchoMode(QLineEdit.EchoMode.Normal if visible else QLineEdit.EchoMode.Password)
+
+    def _mode(self, creating):
+        self.creating = creating
+        ready = self.profiles is not None and self.device is not None
+        for field in (self.password, self.confirm, self.code, self.username):
+            field.clear()
+        self.show_password.setChecked(False)
+        self.import_service.setVisible(not ready)
+        self.accounts.setVisible(ready and not creating)
+        self.username.setVisible(ready and creating)
+        self.password.setVisible(ready)
+        self.confirm.setVisible(ready and creating)
+        self.code.setVisible(ready and creating and bool(self.names))
+        self.show_password.setVisible(ready)
+        self.connect_button.setVisible(ready)
+        self.connect_button.setEnabled(ready)
+        self.add_account.setVisible(ready and bool(self.names))
+        self.copy_device.setVisible(ready and creating and bool(self.names))
+        self.add_account.setText("返回登录" if creating else "添加账号")
+        self.connect_button.setText("创建账号" if creating else "登录")
+        self.password.setPlaceholderText("设置本机口令，至少 8 位" if creating else "输入本机口令")
+        self.status.setStyleSheet("")
+        if not ready:
+            self.caption.setText("连接 ECNUchat")
+            self.lead.setText("选择管理员发给你的 .ecnuchat 连接文件。")
+            self.status.setText("核对地址和证书指纹后确认。\n这台电脑只需导入一次。")
+        elif creating and self.names:
+            self.caption.setText("添加账号")
+            self.lead.setText("请先将设备标识和新用户名发给管理员。")
+            self.status.setText("授权码仅供这台电脑和指定用户名使用，15 分钟内有效。")
+        elif creating:
+            self.caption.setText("创建账号")
+            self.lead.setText("用户名可用 3–20 位字母、数字或下划线。")
+            self.status.setText("账号将与本机绑定。请妥善保管口令和设备密钥，丢失后无法恢复账号。")
+        else:
+            self.caption.setText("欢迎回来")
+            self.lead.setText("使用本机口令解锁你的聊天。")
+            self.status.setText("口令只在本机使用。")
+        (self.username if creating else self.password).setFocus()
+
+    def _copy_device(self):
+        if self.profiles is not None:
+            QApplication.clipboard().setText(self.profiles.device)
+            self.status.setText("已复制设备标识。请同时告知管理员新用户名。")
+
+    def _submit(self):
+        if not self.connect_button.isEnabled() or not self.profiles or not self.device:
             return
-        config = ConnectionConfig(
-            username=username,
-            password=password,
-            host=self.host.text().strip() or "127.0.0.1",
-            port=self.port.value(),
-            db_path=f"data/{username}.db",
-        )
+        name = self.username.text().strip() if self.creating else self.accounts.currentText()
+        try:
+            validate_username(name)
+        except ProtocolError as exc:
+            return self.set_error(str(exc))
+        password = self.password.text()
+        if not password:
+            return self.set_error("请输入本机口令")
+        code = ""
+        if self.creating:
+            if name in self.names:
+                return self.set_error("此账号已在本机，请返回登录")
+            if len(password) < 8 or not password.strip():
+                return self.set_error("请设置至少 8 位的本机口令")
+            if password != self.confirm.text():
+                return self.set_error("两次输入的口令不一致")
+            if self.names:
+                code = self.code.text().strip().upper().replace("-", "").replace(" ", "")
+                if not re.fullmatch("[A-Z2-7]{24}", code):
+                    return self.set_error("请输入管理员提供的 24 位授权码")
+        elif not self.profiles.db(name).is_file():
+            return self.set_error("找不到原账号密钥，已停止登录。请保留本机数据。")
         self.set_busy(True, "正在连接…")
-        self.connectRequested.emit(config)
+        self.password.clear()
+        self.confirm.clear()
+        self.code.clear()
+        self.show_password.setChecked(False)
+        self.connectRequested.emit(ConnectionConfig(name, password, self.profiles, self.device, code))
 
-    def set_busy(self, busy: bool, text: str = "") -> None:
-        self.connect_button.setEnabled(not busy)
+    def set_busy(self, busy: bool, text: str = ""):
+        for control in (self.username, self.accounts, self.password, self.confirm, self.code,
+                        self.show_password, self.add_account, self.copy_device):
+            control.setEnabled(not busy)
+        self.connect_button.setEnabled(not busy and self.profiles is not None)
         self.progress.setVisible(busy)
         if text:
             self.status.setText(text)
             self.status.setStyleSheet("")
 
-    def set_error(self, text: str) -> None:
+    def set_error(self, text: str):
         self.set_busy(False)
         self.status.setText(text)
-        self.status.setStyleSheet("color:#ff6b6b")
+        self.status.setStyleSheet("color:#ba3040")

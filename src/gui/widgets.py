@@ -61,14 +61,14 @@ def ui_font(px: int, weight: QFont.Weight = QFont.Weight.Normal) -> QFont:
 
 
 AVATAR_COLORS = (
-    "#E17076",
-    "#7BC862",
-    "#E5CA77",
-    "#65AADD",
-    "#EE7AAE",
-    "#A695E7",
-    "#6EC9CB",
-    "#FAA774",
+    "#D36A72",
+    "#349479",
+    "#307DD2",
+    "#3489A3",
+    "#8666C0",
+    "#5A70BF",
+    "#398E90",
+    "#C96C46",
 )
 AVATAR_RING = "#17212B"
 
@@ -151,8 +151,8 @@ def paint_avatar(
     if online:
         painter.setPen(Qt.PenStyle.NoPen)
         radius = max(4.5, rect.width() * 0.14)
-        center_x = rect.right() - radius * 0.55
-        center_y = rect.bottom() - radius * 0.55
+        center_x = rect.right() - radius
+        center_y = rect.bottom() - radius
         painter.setBrush(QColor(ring or AVATAR_RING))
         painter.drawEllipse(QPointF(center_x, center_y), radius + 1.7, radius + 1.7)
         painter.setBrush(QColor(online_color))
@@ -317,6 +317,13 @@ class NavButton(IconButton):
 
     def paintEvent(self, event: QPaintEvent) -> None:
         self._fg = self._accent if self.active else self._muted
+        if self.active or self.hasFocus():
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(QColor(self._accent) if self.hasFocus() else Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(self._soft))
+            painter.drawRoundedRect(QRectF(3, 3, self.width() - 6, self.height() - 6), 13, 13)
+            painter.end()
         super().paintEvent(event)
         if self._badge > 0:
             painter = QPainter(self)
@@ -917,10 +924,19 @@ class EmptyState(QWidget):
             return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-        color = "#FFFFFF" if palette.name == "telegram_light" else palette.text_secondary
-        painter.setPen(QColor(color))
-        painter.setFont(ui_font(15))
-        painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "选择一个聊天")
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        x, y = self.width() / 2, self.height() / 2 - 36
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(palette.accent_soft))
+        painter.drawEllipse(QRectF(x - 44, y - 44, 88, 88))
+        paint_icon(painter, "send", QRectF(x - 22, y - 22, 41, 41), palette.accent, self.devicePixelRatioF())
+        painter.setPen(QColor(palette.text))
+        painter.setFont(ui_font(21, QFont.Weight.DemiBold))
+        painter.drawText(QRectF(0, y + 63, self.width(), 32), Qt.AlignmentFlag.AlignCenter, "ECNUchat")
+        painter.setPen(QColor(palette.text_secondary))
+        painter.setFont(ui_font(14))
+        painter.drawText(QRectF(0, y + 103, self.width(), 24), Qt.AlignmentFlag.AlignCenter,
+                         "选择一个会话，或点 ＋ 开始聊天")
 
 
 class EmojiPanel(QFrame):

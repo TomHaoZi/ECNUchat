@@ -3,30 +3,39 @@
 from __future__ import annotations
 
 import asyncio
+import ssl
 import threading
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 from PySide6.QtCore import QThread, Signal
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from websockets.exceptions import ConnectionClosed
 
 from src.attachments import attachment_view, preview_text
 from src.client import IMAGE_PREVIEW_LIMIT, ChatEngine, split_dm_conv
-from src.protocol import fingerprint
+from src.desktop_profile import Profiles
+from src.protocol import ProtocolError, fingerprint
 from src.voice import wav_to_pcm
 
 
 @dataclass(frozen=True)
 class ConnectionConfig:
     username: str
-    password: str
-    host: str = "127.0.0.1"
-    port: int = 8765
-    db_path: str = ""
+    password: str = field(repr=False)
+    profiles: Profiles
+    device: Ed25519PrivateKey = field(repr=False)
+    extra_code: str = field(default="", repr=False)
+
+    @property
+    def db_path(self) -> str:
+        return str(self.profiles.db(self.username))
 
     @property
     def uri(self) -> str:
-        return f"ws://{self.host}:{self.port}"
+        return self.profiles.endpoint.server
 
 
 class EngineWorker(QThread):
@@ -51,6 +60,7 @@ class EngineWorker(QThread):
         self._pending: list[tuple[str, dict[str, Any]]] = []
         self._pending_lock = threading.Lock()
         self._stopping = False
+        self._reconnecting = False
         self.engine: ChatEngine | None = None
 
     def submit(self, action: str, **payload: Any) -> None:
@@ -69,8 +79,14 @@ class EngineWorker(QThread):
     def run(self) -> None:
         try:
             asyncio.run(self._main())
+        except InvalidTag:
+            self.fatalError.emit("口令不正确，或本地账号数据已损坏。")
+        except ssl.SSLCertVerificationError:
+            self.fatalError.emit("无法验证服务器证书，已停止连接。请核对连接文件和系统时间。")
+        except (ConnectionError, TimeoutError, OSError):
+            self.fatalError.emit("连接失败，请检查网络和服务器状态后重试。")
         except Exception as exc:
-            self.fatalError.emit(str(exc))
+            self.fatalError.emit(str(exc) or "无法打开账号")
 
     async def _main(self) -> None:
         self._loop = asyncio.get_running_loop()
@@ -95,7 +111,7 @@ class EngineWorker(QThread):
 
     async def _open_engine(self) -> None:
         config = self.config
-        db_path = config.db_path or f"data/{config.username}.db"
+        db_path = config.db_path
         self.connectionChanged.emit(False, "正在解锁本地保险库…")
         engine = ChatEngine.open(config.username, config.password, db_path)
         engine.on_file_progress = self._emit_file_progress
@@ -105,8 +121,10 @@ class EngineWorker(QThread):
         outbox_before = set(engine.store.list_outbox_peers())
         self.connectionChanged.emit(False, "正在建立安全连接…")
         try:
-            await engine.connect(config.uri)
-        except Exception:
+            await engine.connect(config.uri, device=config.device, extra_code=config.extra_code,
+                                 tls=config.profiles.endpoint.context())
+            self.config = replace(config, extra_code="")
+        except (Exception, asyncio.CancelledError):
             await engine.close()
             self.engine = None
             raise
@@ -128,11 +146,12 @@ class EngineWorker(QThread):
     def _snapshot(self) -> dict[str, Any]:
         assert self.engine is not None
         engine = self.engine
+        privacy = engine.store.load_conversation_privacy()
         recent = [
             {
                 "conv": conv,
                 "sender": sender,
-                "body": preview_text(body),
+                "body": "私密会话" if privacy.get(conv) == "high" else preview_text(body),
                 "ts": ts,
             }
             for conv, sender, body, ts in engine.store.recent_messages()
@@ -149,13 +168,13 @@ class EngineWorker(QThread):
             "connected": engine.connected,
             "online": sorted(engine.online_users),
             "groups": dict(engine.groups),
-            "conversation_privacy": engine.store.load_conversation_privacy(),
+            "conversation_privacy": privacy,
             "sessions": sessions,
             "threads": dict(engine.threads),
             "fingerprints": fingerprints,
             "recent": recent,
             "unread": engine.store.load_unread(),
-            "theme": engine.store.load_ui_value("theme", "telegram"),
+            "theme": engine.store.load_ui_value("theme", "telegram_light"),
             "reduce_motion": engine.store.load_ui_value("reduce_motion", "0") == "1",
             "current_conv": engine.store.load_ui_value("current_conv"),
             "pins": engine.store.load_ui_value("pins", ""),
@@ -210,26 +229,44 @@ class EngineWorker(QThread):
             self.incoming.emit(asdict(item))
             if item.kind == "sys" and item.error == "连接断开":
                 self.connectionChanged.emit(False, "连接断开，正在重连…")
-                await self._reconnect()
+                if not await self._reconnect():
+                    return
             self.snapshot.emit(self._snapshot())
 
-    async def _reconnect(self) -> None:
-        old = self.engine
+    @staticmethod
+    async def _retry_delay(seconds: float):
+        await asyncio.sleep(seconds)
+
+    async def _reconnect(self) -> bool:
+        self._reconnecting = True
+        old, self.engine = self.engine, None
         if old is not None:
             await old.close()
-        for attempt in range(1, 7):
+        delay = .5
+        while not self._stopping:
+            await self._retry_delay(delay)
             if self._stopping:
-                return
+                return False
             try:
-                await asyncio.sleep(min(12, 0.5 * (2 ** (attempt - 1))))
                 await self._open_engine()
+                self._reconnecting = False
                 self.connectionChanged.emit(True, "已重新连接")
-                return
+                return True
+            except ssl.SSLCertVerificationError:
+                reason = "服务器证书验证失败，请核对服务后重新登录"
+                break
             except Exception as exc:
-                self.connectionChanged.emit(
-                    False, f"重连失败（{attempt}/6）：{exc}"
-                )
-        self.fatalError.emit("无法重新连接服务器，请检查服务器地址")
+                disconnected = isinstance(exc, ProtocolError) and str(exc) in {"连接断开", "连接已断开"}
+                if not (isinstance(exc, (OSError, ConnectionClosed)) or disconnected):
+                    reason = "无法恢复会话，请关闭窗口后重新登录"
+                    break
+                delay = min(30, delay * 2)
+                self.connectionChanged.emit(False, f"网络中断，{int(delay)} 秒后自动重连")
+        else:
+            return False
+        self.connectionChanged.emit(False, reason)
+        self.fatalError.emit(reason)
+        return False
 
     async def _pump_commands(self) -> None:
         assert self._commands is not None
@@ -238,6 +275,12 @@ class EngineWorker(QThread):
             if action == "stop":
                 self._stopping = True
                 return
+            if self._reconnecting or self.engine is None:
+                if action in {"send", "send_file", "send_voice"}:
+                    self.messageState.emit(str(payload.get("local_id", "")), "failed", "未连接，请稍后重试")
+                elif action not in {"history", "mark_read", "set_ui", "users", "search"}:
+                    self.actionResult.emit(action, False, "未连接，请稍后重试")
+                continue
             try:
                 await self._handle(action, payload)
             except Exception as exc:
@@ -263,6 +306,7 @@ class EngineWorker(QThread):
                 rows.append(row)
             self.historyReady.emit(conv, rows)
         elif action == "search":
+            privacy = engine.store.load_conversation_privacy()
             rows = [
                 {
                     "id": row[0],
@@ -276,6 +320,7 @@ class EngineWorker(QThread):
                     payload.get("conv"),
                     limit=80,
                 )
+                if privacy.get(row[1]) != "high"
             ]
             self.searchReady.emit(rows)
         elif action == "send":
@@ -484,6 +529,7 @@ class EngineWorker(QThread):
             view["can_save"] = False
         if (
             view.get("media") == "image"
+            and self.engine._privacy_level(conv) != "high"
             and view.get("id")
             and not view.get("saved", True)
             and int(view.get("size") or 0) <= IMAGE_PREVIEW_LIMIT

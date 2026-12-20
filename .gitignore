@@ -14,3 +14,15 @@ data/*.attachments/
 *.egg-info/
 dist/
 build/
+*.ecnuchat
+*.pem
+*.key
+*.dpapi
+*.sqlite3*
+*.whl
+*.msi
+*.dmg
+*.pkg
+*.pfx
+*.p12
+.venv-*/

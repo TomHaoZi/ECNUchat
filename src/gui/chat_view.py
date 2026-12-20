@@ -118,19 +118,25 @@ class ConversationDelegate(QStyledItemDelegate):
         rect = option.rect
         selected = index.row() == self.view.currentIndex().row()
         hovered = index.row() == self.view.hover_row and not selected
+        def highlight(bounds, color):
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(color))
+            painter.drawRoundedRect(QRectF(bounds).adjusted(8, 2, -8, -2), 12, 12)
         if hovered:
-            painter.fillRect(rect, QColor(self.palette.bg_hover))
+            highlight(rect, self.palette.bg_hover)
         if selected:
             selection = self.view.selection_rect_for(index.row(), rect)
             if selection is not None:
                 painter.setClipRect(rect)
-                painter.fillRect(selection, QColor(self.palette.bg_selected))
+                highlight(selection, self.palette.bg_selected)
                 painter.setClipping(False)
         text_color = self.palette.text_selected if selected else self.palette.text
         muted = self.palette.text_selected if selected else self.palette.text_secondary
         if selected and self.palette.light and self.palette.name == "wechat":
             muted = "#3F7A34"
-        avatar = QRectF(16, rect.y() + 12, 48, 48)
+        if selected and self.palette.name == "telegram_light":
+            muted = "#436696"
+        avatar = QRectF(18, rect.y() + 14, 44, 44)
         paint_avatar(
             painter,
             avatar,
@@ -427,9 +433,7 @@ class MessageDelegate(QStyledItemDelegate):
         item = index.data(Qt.ItemDataRole.UserRole)
         if not isinstance(item, ChatItem):
             return QSize(10, 8)
-        width = option.rect.width()
-        if width < 40:
-            width = self.view.viewport().width() or 640
+        width = self.view.viewport().width() or option.rect.width() or 640
         attachment = item.attachment if isinstance(item.attachment, dict) else {}
         key = (
             item.key,
@@ -444,6 +448,7 @@ class MessageDelegate(QStyledItemDelegate):
             item.hint,
             attachment.get("path"),
             attachment.get("media"),
+            self.view.private_media,
             round(float(item.progress), 2),
             width,
             self.palette.name,
@@ -484,7 +489,9 @@ class MessageDelegate(QStyledItemDelegate):
         inner_max = max(48, max_bubble - pad_x * 2)
         attachment = item.attachment if isinstance(item.attachment, dict) else None
         media_kind = str(attachment.get("media") or "file") if attachment else ""
-        if attachment and media_kind == "image":
+        if self.view.private_media and media_kind in {"image", "video"}:
+            media_w, media_h = 220, 64
+        elif attachment and media_kind == "image":
             media_w, media_h = 220, 160
         elif attachment and media_kind == "video":
             media_w, media_h = 220, 132
@@ -776,7 +783,12 @@ class MessageDelegate(QStyledItemDelegate):
         painter.setFont(self.font_meta)
         painter.setPen(QColor(meta_color))
         meta = QRectF(bubble.right() - 68, bubble.bottom() - layout["meta_h"] - 6, 46, layout["meta_h"])
+        if not item.mine:
+            meta.translate(12, 0)
         painter.drawText(meta, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, clock)
+        if not item.mine:
+            self.fail_rects.pop(row, None)
+            return
         icon_rect = QRectF(bubble.right() - 20, bubble.bottom() - 20, 14, 14)
         dpr = self.view.devicePixelRatioF()
         if item.state == "sending":
@@ -797,6 +809,21 @@ class MessageDelegate(QStyledItemDelegate):
         kind = str(attachment.get("media") or "file")
         if kind == "voice":
             self._paint_voice(painter, item, rect, text_color)
+            return
+        if self.view.private_media and kind in {"image", "video"}:
+            painter.save()
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(0, 0, 0, 18))
+            painter.drawRoundedRect(rect, 8, 8)
+            painter.setPen(QColor(text_color))
+            painter.setFont(self.font_body)
+            label = "点击查看私密图片" if kind == "image" else "点击播放私密视频"
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, label)
+            if kind == "video" and attachment.get("encrypted") and item.state != "sending":
+                painter.setFont(self.font_meta)
+                painter.drawText(QRectF(rect.right() - 48, rect.bottom() - 22, 44, 18),
+                                 Qt.AlignmentFlag.AlignCenter, "下载")
+            painter.restore()
             return
         data = attachment.get("data")
         if kind == "image" and isinstance(data, (bytes, bytearray)) and data:
@@ -946,7 +973,7 @@ class MessageDelegate(QStyledItemDelegate):
     def _can_save(self, item: ChatItem) -> bool:
         attachment = item.attachment if isinstance(item.attachment, dict) else {}
         return bool(
-            attachment.get("can_save")
+            not self.view.private_media and attachment.get("can_save")
             and attachment.get("media") in {"image", "video"}
             and item.state != "sending"
         )
@@ -1055,6 +1082,7 @@ class MessageList(QListView):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("messages")
+        self.private_media = False
         self._model = MessageModel(self)
         self.setModel(self._model)
         self.delegate = MessageDelegate(self)
@@ -1082,6 +1110,12 @@ class MessageList(QListView):
         if hasattr(bar, "set_color"):
             bar.set_color(palette.scroll)
         self.viewport().update()
+
+    def set_private_media(self, private: bool) -> None:
+        if private != self.private_media:
+            self.private_media = private
+            self.doItemsLayout()
+            self.viewport().update()
 
     def set_messages(self, items: list[ChatItem]) -> None:
         self.delegate.invalidate()
@@ -1191,6 +1225,9 @@ class MessageList(QListView):
     def resizeEvent(self, event) -> None:
         self.delegate.invalidate()
         super().resizeEvent(event)
+        if event.size().width() != event.oldSize().width():
+            # Wrapped rows need fresh positions as well as fresh size hints.
+            self.doItemsLayout()
 
 
 def _paint_viewport(view: QListView, color: str) -> None:

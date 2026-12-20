@@ -1,0 +1,11 @@
+#!/bin/sh
+# Run as root from a private server console. Never put this code in an installer.
+set -eu
+if [ "$#" -ne 2 ]; then
+    echo 'Usage: sudo ecnuchat-allow-extra DEVICE_ID NEW_USERNAME' >&2
+    exit 2
+fi
+cd /opt/ecnuchat-native/current
+exec /usr/sbin/runuser -u ecnuchat-native -- /usr/bin/env PYTHONPATH=/opt/ecnuchat-native/deps \
+    /usr/bin/python3 -sB -m src.native_service --state /var/lib/ecnuchat-native \
+    allow-extra --device "$1" --username "$2"

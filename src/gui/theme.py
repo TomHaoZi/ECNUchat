@@ -157,48 +157,20 @@ PALETTES: dict[str, Palette] = {
         overlay="#EDEDED",
     ),
     "telegram_light": _p(
-        name="telegram_light",
-        light=True,
-        bg="#FFFFFF",
-        bg_nav="#FFFFFF",
-        bg_side="#FFFFFF",
-        bg_chat="#8EABCB",
-        bg_header="#FFFFFF",
-        bg_composer="#FFFFFF",
-        bg_input="#F4F4F5",
-        bg_hover="#F4F4F5",
-        bg_selected="#3390EC",
-        bg_card="#FFFFFF",
-        bg_menu="#FFFFFF",
-        bubble_out="#EEFFDE",
-        bubble_in="#FFFFFF",
-        text="#000000",
-        text_out="#000000",
-        text_selected="#FFFFFF",
-        text_secondary="#707579",
-        text_tertiary="#8A9499",
-        meta_out="#5C9E55",
-        meta_in="#8A9499",
-        accent="#3390EC",
-        accent_hover="#4BA0F5",
-        accent_soft="#E5F2FF",
-        accent_text="#FFFFFF",
-        online="#31D158",
-        danger="#FF3B30",
-        warning="#E3A008",
-        warning_bg="#FFF6DE",
-        warning_text="#7A5A10",
-        danger_bg="#FDECEC",
-        danger_text="#A32020",
-        unread="#3390EC",
-        border="#E6E6E6",
-        hairline="#E6E6E6",
-        system_bg="#6E96B8",
-        system_text="#FFFFFF",
-        security_bg="#FDECEC",
-        scroll="#B7C6D4",
-        overlay="#F4F7FB",
+        name="telegram_light", light=True,
+        bg="#FFFFFF", bg_nav="#F0F5FE", bg_side="#FFFFFF", bg_chat="#F4F7FC",
+        bg_header="#FFFFFF", bg_composer="#FFFFFF", bg_input="#F1F5FA",
+        bg_hover="#F3F7FD", bg_selected="#E5EFFF", bg_card="#FFFFFF", bg_menu="#FFFFFF",
+        bubble_out="#2566DC", bubble_in="#FFFFFF", text="#172A42", text_out="#FFFFFF",
+        text_selected="#103F91", text_secondary="#5D708A", text_tertiary="#74859B",
+        meta_out="#D9E8FF", meta_in="#657B95",
+        accent="#2566DC", accent_hover="#1756C6", accent_soft="#DCEAFF", accent_text="#FFFFFF",
+        online="#17B486", danger="#CB3548", warning="#BC7300",
+        warning_bg="#FFF6DE", warning_text="#7A5A10", danger_bg="#FDECEC", danger_text="#A32020",
+        unread="#2566DC", border="#DAE3F0", hairline="#E6ECF4", system_bg="#E7EDF6",
+        system_text="#586D89", security_bg="#FDECEC", scroll="#BDCCDF", overlay="#F4F7FB",
     ),
+
 }
 
 THEME_ORDER = ("telegram", "wechat", "telegram_light")
@@ -328,6 +300,12 @@ def stylesheet(theme: Palette | str = "telegram") -> str:
         color: {p.text};
         background: transparent;
     }}
+    QLabel#pageTitle {{
+        font-size: 21px;
+        font-weight: 700;
+        color: {p.text};
+        background: transparent;
+    }}
     QLabel#name {{
         font-size: 15px;
         font-weight: 600;
@@ -368,9 +346,11 @@ def stylesheet(theme: Palette | str = "telegram") -> str:
     QLineEdit#searchField {{
         background: {p.bg_input};
         border: none;
-        border-radius: 18px;
-        padding: 7px 14px;
+        border-radius: 10px;
+        padding: 7px 9px;
         min-height: 20px;
+        font-size: 14px;
+        placeholder-text-color: {p.text_secondary};
     }}
     QLineEdit:focus, QSpinBox:focus, QLineEdit#searchField:focus {{
         border: none;

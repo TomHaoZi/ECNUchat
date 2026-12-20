@@ -85,9 +85,8 @@ def test_over_8gib_is_rejected(tmp_path: Path) -> None:
     else:
         raise AssertionError("超过 8GiB 仍被接受")
     huge = tmp_path / "huge.bin"
-    with huge.open("wb") as handle:
-        handle.seek(MAX_FILE_BYTES)
-        handle.write(b"x")
+    from tests.large_file import large_test_file
+    large_test_file(huge, MAX_FILE_BYTES + 1)
     try:
         seal_path(huge, tmp_path / "cipher", "huge.bin")
     except AttachmentError as exc:

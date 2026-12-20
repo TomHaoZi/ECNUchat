@@ -1,0 +1,5 @@
+desktop/build_macos.sh text eol=lf
+deploy/ecnuchat-allow-extra text eol=lf
+deploy/ecnuchat-native.service text eol=lf
+.github/workflows/*.yml text eol=lf
+desktop/licenses/*.txt text eol=lf

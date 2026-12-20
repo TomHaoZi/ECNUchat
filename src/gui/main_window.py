@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import tempfile
 import time
 import uuid
@@ -17,6 +18,7 @@ from PySide6.QtGui import (
     QCursor,
     QDesktopServices,
     QGuiApplication,
+    QIcon,
     QImageReader,
     QKeySequence,
     QPainter,
@@ -44,7 +46,7 @@ from src.gui.app_pages import DropboxBoard, MomentBoard, MomentComposer, PeopleP
 from src.attachments import MAX_FILE_BYTES, format_size, guess_mime, media_kind
 from src.protocol import ProtocolError, validate_group_name
 from src.gui.chat_view import ConvItem, ConversationList, MessageList, group_flags
-from src.gui.icons import paint_icon
+from src.gui.icons import icon, paint_icon
 from src.gui.people import ContactBook, PeoplePicker, build_directory, people_from_snapshot
 from src.gui.engine_worker import EngineWorker
 from src.gui.logic import (
@@ -78,6 +80,7 @@ from src.gui.widgets import (
     IconButton,
     InputShell,
     MenuRow,
+    NavButton,
     MessageBubble,
     NewMessageButton,
     SendButton,
@@ -311,7 +314,7 @@ class MainWindow(QMainWindow):
         self.snapshot_data = initial
         self.unread: dict[str, int] = dict(initial.get("unread", {}))
         self.bubbles: dict[str, MessageBubble] = {}
-        self.theme = str(initial.get("theme", "telegram"))
+        self.theme = str(initial.get("theme", "telegram_light"))
         if self.theme not in PALETTES:
             self.theme = "telegram"
         self._palette = PALETTES[self.theme]
@@ -350,9 +353,12 @@ class MainWindow(QMainWindow):
         self._fp: BlurDialog | None = None
         self._fp_value = ""
         self._staged: dict[str, Any] | None = None
-        self.setWindowTitle(f"{PROJECT_NAME} — {self.username}")
-        self.resize(1180, 760)
-        self.setMinimumSize(420, 560)
+        self._drafts: dict[str, str] = {}
+        self._paste_dir: tempfile.TemporaryDirectory | None = None
+        self.setWindowTitle(f"ECNUchat — {self.username}")
+        area = self.screen().availableGeometry()
+        self.resize(min(1200, area.width() - 40), min(780, area.height() - 64))
+        self.setMinimumSize(380, 520)
         self._build()
         self._connect_worker()
         self.apply_theme(self.theme, persist=False, animate=False)
@@ -380,6 +386,33 @@ class MainWindow(QMainWindow):
         body.setSpacing(0)
         outer.addLayout(body, 1)
 
+        self._page_index = 0
+        self.rail = QWidget()
+        self.rail.setObjectName("nav")
+        self.rail.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.rail.setFixedWidth(68)
+        rail = QVBoxLayout(self.rail)
+        rail.setContentsMargins(0, 18, 0, 16)
+        rail.setSpacing(9)
+        self.rail_avatar = AvatarWidget(38)
+        self.rail_avatar.set_person(self.username, online=self._connected)
+        self.rail_avatar.setToolTip(self.username)
+        rail.addWidget(self.rail_avatar, alignment=Qt.AlignmentFlag.AlignHCenter)
+        rail.addSpacing(12)
+        self.rail_buttons = []
+        for i, (name, label) in enumerate((("chat", "消息"), ("contacts", "联系人"),
+                                           ("moments", "朋友圈"), ("box", "文件"), ("settings", "设置"))):
+            if i == 4:
+                rail.addStretch()
+            btn = NavButton(name)
+            btn.setToolTip(label)
+            btn.setAccessibleName(label)
+            btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            btn.clicked.connect(lambda checked=False, page=i: self._show_page(page))
+            rail.addWidget(btn, alignment=Qt.AlignmentFlag.AlignHCenter)
+            self.rail_buttons.append(btn)
+        body.addWidget(self.rail)
+
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter.setChildrenCollapsible(False)
         self.splitter.setHandleWidth(1)
@@ -393,9 +426,9 @@ class MainWindow(QMainWindow):
         side.setContentsMargins(0, 0, 0, 0)
         side.setSpacing(0)
         self.side_head = QWidget()
-        self.side_head.setFixedHeight(56)
+        self.side_head.setFixedHeight(66)
         head_layout = QHBoxLayout(self.side_head)
-        head_layout.setContentsMargins(4, 8, 8, 8)
+        head_layout.setContentsMargins(16, 8, 12, 6)
         head_layout.setSpacing(2)
         self.menu_button = IconButton("menu", 40, 20)
         self.menu_button.setToolTip("菜单")
@@ -405,14 +438,15 @@ class MainWindow(QMainWindow):
         self.side_back.clicked.connect(lambda: self._show_page(0))
         self.side_back.hide()
         self.side_title = QLabel("聊天")
-        self.side_title.setObjectName("title")
+        self.side_title.setObjectName("pageTitle")
         self.side_title.hide()
         self.compose_button = IconButton("plus", 36, 18)
         self.compose_button.setToolTip("新建")
         self.compose_button.clicked.connect(self._compose_menu)
         self.search = QLineEdit()
         self.search.setObjectName("searchField")
-        self.search.setPlaceholderText("搜索")
+        self.search.setPlaceholderText("搜索会话和消息")
+        self.search_action = self.search.addAction(QIcon(), QLineEdit.ActionPosition.LeadingPosition)
         self.search.setClearButtonEnabled(True)
         self.search.setFixedHeight(36)
         self.search_timer = QTimer(self)
@@ -423,9 +457,13 @@ class MainWindow(QMainWindow):
         head_layout.addWidget(self.menu_button)
         head_layout.addWidget(self.side_back)
         head_layout.addWidget(self.side_title, 1)
-        head_layout.addWidget(self.search, 1)
         head_layout.addWidget(self.compose_button)
         side.addWidget(self.side_head)
+        self.search_row = QWidget()
+        search_layout = QHBoxLayout(self.search_row)
+        search_layout.setContentsMargins(14, 0, 14, 12)
+        search_layout.addWidget(self.search)
+        side.addWidget(self.search_row)
 
         self.page_chat = QWidget()
         chat_page = QVBoxLayout(self.page_chat)
@@ -549,9 +587,9 @@ class MainWindow(QMainWindow):
         self.header = QWidget()
         self.header.setObjectName("header")
         self.header.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.header.setFixedHeight(56)
+        self.header.setFixedHeight(68)
         header_layout = QHBoxLayout(self.header)
-        header_layout.setContentsMargins(12, 8, 12, 8)
+        header_layout.setContentsMargins(20, 10, 16, 10)
         header_layout.setSpacing(10)
         self.back_button = IconButton("back", 36, 18)
         self.back_button.setToolTip("返回")
@@ -579,7 +617,9 @@ class MainWindow(QMainWindow):
         titles.addWidget(self.chat_title)
         titles.addLayout(typing_row)
         header_layout.addLayout(titles, 1)
-        self.info_button = QPushButton("指纹", self)
+        self.info_button = IconButton("lock", 36, 18)
+        self.info_button.setAccessibleName("核对加密指纹")
+        header_layout.addWidget(self.info_button)
         self.info_button.hide()
         self.info_button.setEnabled(False)
         self.info_button.clicked.connect(self.show_fingerprint)
@@ -614,7 +654,7 @@ class MainWindow(QMainWindow):
         self.composer_bar.setObjectName("composer")
         self.composer_bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         composer_layout = QHBoxLayout(self.composer_bar)
-        composer_layout.setContentsMargins(12, 8, 12, 12)
+        composer_layout.setContentsMargins(16, 14, 16, 16)
         composer_layout.setSpacing(8)
         self.emoji_button = IconButton("emoji", 36, 20)
         self.emoji_button.setToolTip("表情")
@@ -720,7 +760,7 @@ class MainWindow(QMainWindow):
         self._typing_anim.setLoopCount(-1)
         self._typing_anim.valueChanged.connect(self._on_typing_phase)
         self.call_overlay = CallOverlay(self.chat)
-        self.call_overlay.acceptClicked.connect(lambda: self.worker.submit("call_accept"))
+        self.call_overlay.acceptClicked.connect(self._accept_call)
         self.call_overlay.rejectClicked.connect(lambda: self.worker.submit("call_reject"))
         self.call_overlay.hangupClicked.connect(lambda: self.worker.submit("call_hangup"))
         self.chat.installEventFilter(self)
@@ -924,6 +964,14 @@ class MainWindow(QMainWindow):
         self.self_avatar.online_color = palette.online
         self.header_avatar.online_color = palette.online
         self.self_avatar.ring = palette.bg_nav
+        self.rail_avatar.online_color = palette.online
+        self.rail_avatar.ring = palette.bg_nav
+        self.rail_avatar.update()
+        self.search_action.setIcon(icon("search", palette.text_secondary, 17, self.devicePixelRatioF()))
+        for index, btn in enumerate(self.rail_buttons):
+            btn.set_active(index == self._page_index)
+            btn.apply_nav(palette.accent, palette.accent_soft, palette.text_secondary,
+                          palette.bg_selected, palette.unread)
         self.header_avatar.ring = palette.bg_header
         self.self_avatar.update()
         self.header_avatar.update()
@@ -934,6 +982,7 @@ class MainWindow(QMainWindow):
             self.emoji_button,
             self.attach_button,
             self.more_button,
+            self.info_button,
             self.call_button,
             self.back_button,
             self.compose_button,
@@ -969,7 +1018,8 @@ class MainWindow(QMainWindow):
         self._refresh_badges()
 
     def _show_page(self, index: int) -> None:
-        titles = ("聊天", "联系人", "朋友圈", "文件", "设置")
+        self._page_index = index
+        titles = ("消息", "联系人", "朋友圈", "文件", "设置")
         self.side_title.setText(titles[index])
         for i, page in enumerate(self._stack):
             page.setVisible(i == index)
@@ -981,18 +1031,19 @@ class MainWindow(QMainWindow):
             self.main_stack.setCurrentWidget(self.chat)
         on_chats = index == 0
         on_contacts = index == 1
-        self.menu_button.setVisible(on_chats)
-        self.side_back.setVisible(not on_chats)
-        self.side_title.setVisible(not on_chats and not on_contacts)
+        self.menu_button.setVisible(self._compact and on_chats)
+        self.side_back.setVisible(self._compact and not on_chats)
+        self.side_title.show()
         self.compose_button.setVisible(index in (0, 1))
         self.compose_button.setToolTip("新建消息" if index == 0 else "新建")
         searching = index in (0, 1)
         self.search.setVisible(searching)
+        self.search_row.setVisible(searching)
         if hasattr(self, "side_stack"):
             self.side_stack.setCurrentWidget(self.pages)
         self.search.blockSignals(True)
         self.search.clear()
-        self.search.setPlaceholderText("搜索用户名，添加好友" if index == 1 else "搜索")
+        self.search.setPlaceholderText("搜索用户名，添加好友" if index == 1 else "搜索会话和消息")
         self.search.blockSignals(False)
         if self._palette:
             self._set_palette(self._palette)
@@ -1031,11 +1082,13 @@ class MainWindow(QMainWindow):
             display = str(profile.get("display_name") or self.username)
             self.menu_name.setText(display)
             self.self_avatar.set_person(display, online=True, avatar=str(profile.get("avatar") or ""))
+            self.rail_avatar.set_person(display, online=self._connected, avatar=str(profile.get("avatar") or ""))
         if self.current_conv:
             self.update_header()
         self._refresh_badges()
 
     def rebuild_conversations(self) -> None:
+        privacy = self.snapshot_data.get("conversation_privacy") or {}
         recent = {row["conv"]: row for row in self.snapshot_data.get("recent", [])}
         keys = set(recent)
         groups = self.snapshot_data.get("groups", {})
@@ -1080,7 +1133,7 @@ class MainWindow(QMainWindow):
             row = recent.get(conv, {})
             kind = "dm" if str(conv).startswith("dm:") else "group"
             peer = conv[3:].split("#", 1)[0] if kind == "dm" else ""
-            preview = str(row.get("body", "") or "")
+            preview = "私密会话" if privacy.get(conv) == "high" else str(row.get("body", "") or "")
             if str(conv).startswith("invite:"):
                 preview = preview or self._invite_preview(conv[7:])
             elif str(conv).startswith("request:"):
@@ -1194,11 +1247,13 @@ class MainWindow(QMainWindow):
     def _refresh_badges(self) -> None:
         total = sum(self.unread.values())
         self.nav_chat.set_badge(total)
+        self.rail_buttons[0].set_badge(total)
         if "friends" in self.snapshot_data:
             pending = len(self.snapshot_data.get("incoming") or [])
             pending += len(self.snapshot_data.get("group_incoming") or [])
             pending += len(self.snapshot_data.get("group_requests") or [])
             self.nav_contacts.set_badge(pending)
+            self.rail_buttons[1].set_badge(pending)
 
     def conv_title(self, conv: str) -> str:
         if conv.startswith("invite:"):
@@ -1296,6 +1351,21 @@ class MainWindow(QMainWindow):
             if self._voice_active:
                 self._cancel_voice()
             self._stop_voice_playback()
+            if self.current_conv != conv:
+                if self.current_conv:
+                    draft = self.composer.toPlainText()
+                    if draft:
+                        self._drafts[self.current_conv] = draft
+                    else:
+                        self._drafts.pop(self.current_conv, None)
+                self._arm_text_send = False
+                self._clear_staged()
+                self.reply_bar.clear_reply()
+                self.emoji_panel.hide()
+                self.composer.setPlainText(self._drafts.pop(conv, ""))
+                self.composer.moveCursor(self.composer.textCursor().MoveOperation.End)
+                self.messages.set_messages([])
+                self.bubbles.clear()
             self.current_conv = conv
             self.unread[conv] = 0
             self._pending_new = 0
@@ -1324,6 +1394,9 @@ class MainWindow(QMainWindow):
             self._in_open = False
 
     def update_header(self) -> None:
+        self.header.setVisible(bool(self.current_conv))
+        level = (self.snapshot_data.get("conversation_privacy") or {}).get(self.current_conv, "low")
+        self.messages.set_private_media(level == "high")
         if not self.current_conv:
             self.chat_title.setText("")
             self.chat_subtitle.setText("")
@@ -1340,7 +1413,7 @@ class MainWindow(QMainWindow):
         self.composer_bar.setVisible(conv.startswith(("dm:", "group:")))
         self.invite_bar.setVisible(pending)
         self.info_button.setEnabled(conv.startswith("dm:"))
-        self.info_button.hide()
+        self.info_button.setVisible(conv.startswith("dm:"))
         self.call_button.setVisible(conv.startswith("dm:"))
         if conv.startswith("dm:"):
             peer = self._dm_peer(conv)
@@ -1348,12 +1421,10 @@ class MainWindow(QMainWindow):
             generation = self.snapshot_data.get("sessions", {}).get(peer, 0)
             short_fp = self.snapshot_data.get("fingerprints", {}).get(peer, "")
             fp_text = f" · 指纹 {short_fp}" if short_fp else ""
-            level = (self.snapshot_data.get("conversation_privacy") or {}).get(conv, "low")
             privacy = " · 私密" if level == "high" else ""
             self.chat_title.setText(self.conv_title(conv))
-            self.chat_subtitle.setText(
-                f"{'在线' if online else '离线'} · 双棘轮代数 {generation}{privacy}{fp_text}"
-            )
+            self.chat_subtitle.setText(f"{'在线' if online else '离线'} · 端到端加密{privacy}")
+            self.info_button.setToolTip(f"核对加密指纹\n双棘轮代数 {generation}{fp_text}")
             self.header_avatar.set_person(peer, online=online)
         elif conv.startswith("invite:"):
             name = conv[7:]
@@ -1624,6 +1695,9 @@ class MainWindow(QMainWindow):
         fade.start()
 
     def send_current(self) -> None:
+        if not self._connected:
+            self.show_toast("连接恢复后再发送，草稿已保留")
+            return
         if self._staged:
             self._send_staged()
             return
@@ -1797,7 +1871,8 @@ class MainWindow(QMainWindow):
     def show_search_results(self, rows: list[dict[str, Any]]) -> None:
         if not self.search.text().strip() or self.page_contacts.isVisible():
             return
-        self._history_hits = list(rows)
+        privacy = self.snapshot_data.get("conversation_privacy") or {}
+        self._history_hits = [row for row in rows if privacy.get(row.get("conv")) != "high"]
         self._search_mode = True
         self._render_search()
 
@@ -1962,7 +2037,7 @@ class MainWindow(QMainWindow):
 
     def show_fingerprint(self) -> None:
         if self.current_conv and self.current_conv.startswith("dm:"):
-            self.worker.submit("fingerprint", username=self.current_conv[3:])
+            self.worker.submit("fingerprint", username=self._dm_peer(self.current_conv))
 
     def _show_fingerprint_card(self, username: str, fingerprint: str) -> None:
         if self._fp is None:
@@ -1989,7 +2064,7 @@ class MainWindow(QMainWindow):
             card_layout.addWidget(self._fp_body)
             card_layout.addWidget(copy)
             card_layout.addWidget(close)
-            overlay.card.setFixedSize(420, 280)
+            overlay.card.setMaximumWidth(420)
             self._fp = overlay
             self._fp.apply_palette(self._palette)
         self._fp_value = fingerprint
@@ -2066,9 +2141,14 @@ class MainWindow(QMainWindow):
             self.show_toast(data)
 
     def on_connection(self, connected: bool, text: str) -> None:
+        was_connected = self._connected
         self._connected = connected
+        self.rail_avatar.online = connected
+        self.rail_avatar.update()
         if connected:
             self.banner.set_mode("hidden", text)
+            if not was_connected and self.current_conv and self.current_conv.startswith(("dm:", "group:")):
+                self.worker.submit("history", conv=self.current_conv)
         elif "重连" in text or "正在" in text:
             self.banner.set_mode("warn", text)
         else:
@@ -2132,6 +2212,8 @@ class MainWindow(QMainWindow):
             self._end_recording()
 
     def _voice_blocked_reason(self) -> str | None:
+        if not self._connected:
+            return "未连接，暂时不能发送语音"
         if not self.current_conv:
             return "先选择一个聊天"
         if not self.current_conv.startswith(("dm:", "group:")):
@@ -2142,12 +2224,37 @@ class MainWindow(QMainWindow):
             return "正在通话"
         return None
 
+    def _microphone_allowed(self) -> bool:
+        if sys.platform != "darwin":
+            return True
+        from PySide6.QtCore import QMicrophonePermission
+        app = QGuiApplication.instance()
+        permission = QMicrophonePermission()
+        status = app.checkPermission(permission)
+        if status == Qt.PermissionStatus.Granted:
+            return True
+        denied = "请在系统设置的隐私与安全性中允许 ECNUchat 使用麦克风"
+        if status == Qt.PermissionStatus.Undetermined:
+            def resolved(*_args):
+                granted = app.checkPermission(permission) == Qt.PermissionStatus.Granted
+                self.show_toast("麦克风已开启，请再试一次" if granted else denied, error=not granted)
+            app.requestPermission(permission, self, resolved)
+        else:
+            self.show_toast(denied, error=True)
+        return False
+
+    def _accept_call(self) -> None:
+        if self._microphone_allowed():
+            self.worker.submit("call_accept")
+
     def _begin_recording(self) -> None:
         if self._voice_active:
             return
         reason = self._voice_blocked_reason()
         if reason:
             self.show_toast(reason, error=True)
+            return
+        if not self._microphone_allowed():
             return
         self.emoji_panel.hide()
         error = self._capture.start()
@@ -2304,13 +2411,14 @@ class MainWindow(QMainWindow):
         mime = guess_mime(file_path.name)
         kind = media_kind(mime)
         pixmap = None
-        if kind == "image":
+        if kind == "image" and not self.messages.private_media:
             reader = QImageReader(str(file_path))
             reader.setAutoTransform(True)
             image = reader.read()
             if not image.isNull():
                 pixmap = QPixmap.fromImage(image)
         self._staged = {
+            "conv": self.current_conv,
             "path": str(file_path),
             "name": file_path.name,
             "size": size,
@@ -2343,8 +2451,9 @@ class MainWindow(QMainWindow):
         image = clipboard.image()
         if image.isNull():
             return False
-        folder = Path(tempfile.gettempdir()) / "ecnuchat-paste"
-        folder.mkdir(parents=True, exist_ok=True)
+        if self._paste_dir is None:
+            self._paste_dir = tempfile.TemporaryDirectory(prefix="ecnuchat-paste-")
+        folder = Path(self._paste_dir.name)
         path = folder / f"{uuid.uuid4().hex}.png"
         if not image.save(str(path), "PNG"):
             return False
@@ -2355,8 +2464,15 @@ class MainWindow(QMainWindow):
         staged = self._staged
         if staged is None:
             return
-        if not self.current_conv:
+        if not self.current_conv or not self.current_conv.startswith(("dm:", "group:")):
             self.show_toast("先选择一个聊天")
+            return
+        if staged.get("conv") != self.current_conv:
+            self._clear_staged()
+            self.show_toast("会话已更换，请重新选择文件")
+            return
+        if self.current_conv.startswith("dm:") and not self._dm_allowed(self._dm_peer(self.current_conv)):
+            self.show_toast("需要对方同意好友申请后才能发送文件", error=True)
             return
         caption = self.composer.toPlainText().strip()
         if self.reply_bar.author:
@@ -2416,16 +2532,16 @@ class MainWindow(QMainWindow):
         layout.setSpacing(10)
         heading = QLabel(f"和 {name} 的新聊天")
         heading.setObjectName("title")
-        hint = QLabel("两种都是端到端加密。区别只在图片和视频能不能另存成明文。")
+        hint = QLabel("两种聊天均使用端到端加密。请选择预览和保存方式。")
         hint.setObjectName("secondary")
         hint.setWordWrap(True)
         normal = QPushButton("普通聊天")
         normal.setObjectName("primary")
-        normal_hint = QLabel("可以观看，也可以把图片和视频另存到电脑。")
+        normal_hint = QLabel("显示消息摘要和媒体预览，允许另存图片和视频。")
         normal_hint.setObjectName("caption")
         normal_hint.setWordWrap(True)
         secret = QPushButton("私密聊天")
-        secret_hint = QLabel("可以观看。图片和视频不能另存成明文，加密副本仍然可以下载。")
+        secret_hint = QLabel("隐藏摘要、搜索结果和缩略图。点开可查看图片和视频，只允许下载加密副本。")
         secret_hint.setObjectName("caption")
         secret_hint.setWordWrap(True)
         cancel = QPushButton("取消")
@@ -2863,6 +2979,11 @@ class MainWindow(QMainWindow):
     def _apply_responsive(self) -> None:
         compact = self.width() < 800
         self._compact = compact
+        self.rail.setVisible(not compact)
+        self.menu_button.setVisible(compact and self._page_index == 0)
+        self.side_back.setVisible(compact and self._page_index != 0)
+        if not compact and self.side_stack.currentWidget() is self.menu_panel:
+            self.side_stack.setCurrentWidget(self.pages)
         show_chat = bool(self.current_conv) and self._pane == "chat"
         self.back_button.setVisible(compact and show_chat)
         if compact:
@@ -2925,7 +3046,7 @@ class MainWindow(QMainWindow):
         self._stop_voice_playback()
         try:
             from PySide6.QtCore import QBuffer, QIODevice
-            from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QMediaDevices
+            from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QMediaDevices, QtAudio
         except Exception:
             self.show_toast("这台电脑暂时放不了语音", error=True)
             return
@@ -2947,7 +3068,7 @@ class MainWindow(QMainWindow):
             return
         sink = QAudioSink(device, fmt, self)
         sink.start(buffer)
-        if sink.error() != QAudioSink.Error.NoError:
+        if sink.error() != QtAudio.Error.NoError:
             sink.stop()
             self.show_toast("语音播放失败", error=True)
             return
@@ -2968,11 +3089,11 @@ class MainWindow(QMainWindow):
             self._play_timer.stop()
             return
         try:
-            from PySide6.QtMultimedia import QAudioSink
+            from PySide6.QtMultimedia import QtAudio
 
             state = sink.state()
-            idle = state == QAudioSink.State.IdleState
-            failed = sink.error() != QAudioSink.Error.NoError
+            idle = state == QtAudio.State.IdleState
+            failed = sink.error() != QtAudio.Error.NoError
             heard = int(sink.processedUSecs())
         except Exception:
             self._stop_voice_playback()
@@ -3032,6 +3153,9 @@ class MainWindow(QMainWindow):
         return peer
 
     def _dial_call(self) -> None:
+        if not self._connected:
+            self.show_toast("未连接，暂时不能通话")
+            return
         conv = self.current_conv or ""
         if not conv.startswith("dm:"):
             return
@@ -3041,6 +3165,8 @@ class MainWindow(QMainWindow):
         peer = self._dm_peer(conv)
         if not self._dm_allowed(peer):
             self.show_toast("需要对方同意好友申请后才能发消息", error=True)
+            return
+        if not self._microphone_allowed():
             return
         if self._voice_active:
             self._cancel_voice()

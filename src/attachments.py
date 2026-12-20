@@ -20,6 +20,7 @@ from typing import Any
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from src.pio import read_at
 from src.voice import format_duration, read_voice
 
 MAX_FILE_BYTES = 8 * 1024 * 1024 * 1024
@@ -110,7 +111,7 @@ def encrypt_chunk(meta: FileMeta, index: int, piece: bytes) -> bytes:
 
 def read_plain_chunk(fd: int, meta: FileMeta, index: int) -> bytes:
     want = plaintext_len(meta.size, meta.chunks, index)
-    piece = os.pread(fd, want, index * FILE_PLAIN_CHUNK)
+    piece = read_at(fd, want, index * FILE_PLAIN_CHUNK)
     if len(piece) != want:
         raise AttachmentError("文件读取中断")
     return piece

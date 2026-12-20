@@ -17,6 +17,7 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
 from src.attachments import FILE_PLAIN_CHUNK, GCM_TAG_LEN, cipher_len
 from src.double_ratchet import RatchetState
+from src.pio import BINARY, read_at, write_at
 from src.prekeys import IdentityKeys, OneTimePrekey, PqOneTimePrekey, SignedPrekey
 from src.protocol import b64d, b64e, decode_group_state, encode_group_state
 
@@ -258,7 +259,6 @@ class ClientStore:
                 created REAL NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_history_conv_id ON history(conv, id);
-            CREATE INDEX IF NOT EXISTS idx_history_body ON history(body);
             """
         )
         peers_cols = {
@@ -275,16 +275,21 @@ class ClientStore:
     def create(self, password: str, identity: IdentityKeys) -> None:
         salt = os.urandom(SALT_LEN)
         self._key = derive_vault_key(password, salt)
-        self.conn.execute("INSERT INTO meta(k, v) VALUES('salt', ?)", (salt,))
-        self.conn.commit()
-        self.save_identity(identity)
+        with self.conn:
+            self.conn.execute("INSERT INTO meta(k, v) VALUES('salt', ?)", (salt,))
+            self.conn.execute("INSERT INTO meta(k, v) VALUES('sealed_bodies', ?)", (b"1",))
+            self.save_identity(identity)
 
     def unlock(self, password: str) -> IdentityKeys:
         row = self.conn.execute("SELECT v FROM meta WHERE k='salt'").fetchone()
         if not row:
             raise RuntimeError("本地还没有身份，请先注册")
         self._key = derive_vault_key(password, row[0])
-        return self.load_identity()
+        try:
+            return self.load_identity()
+        except Exception:
+            self._key = None
+            raise
 
     def _require_key(self) -> bytes:
         if self._key is None:
@@ -545,10 +550,26 @@ class ClientStore:
         rows = self.conn.execute("SELECT peer FROM sessions").fetchall()
         return [r[0] for r in rows]
 
+    def _seal_text(self, body: str, *fields: str) -> bytes:
+        nonce = os.urandom(NONCE_LEN)
+        aad = json.dumps(["ECNUchat/text/v1", *fields], separators=(",", ":")).encode()
+        return nonce + AESGCM(self._require_key()).encrypt(nonce, body.encode(), aad)
+
+    def _open_text(self, body: bytes | str, *fields: str) -> str:
+        key = self._require_key()
+        if isinstance(body, str):
+            # Only legacy source checkouts created text rows. Installed clients
+            # get a new vault and reject cleartext substituted for a sealed row.
+            if self.conn.execute("SELECT 1 FROM meta WHERE k='sealed_bodies'").fetchone():
+                raise ValueError("本机消息格式异常")
+            return body
+        aad = json.dumps(["ECNUchat/text/v1", *fields], separators=(",", ":")).encode()
+        return AESGCM(key).decrypt(body[:NONCE_LEN], body[NONCE_LEN:], aad).decode()
+
     def add_history(self, conv: str, sender: str, body: str) -> None:
         self.conn.execute(
             "INSERT INTO history(conv, sender, body, ts) VALUES(?,?,?,?)",
-            (conv, sender, body, time.time()),
+            (conv, sender, self._seal_text(body, "history", conv, sender), time.time()),
         )
         self.conn.commit()
 
@@ -557,7 +578,7 @@ class ClientStore:
             "SELECT sender, body, ts FROM history WHERE conv=? ORDER BY id DESC LIMIT ?",
             (conv, limit),
         ).fetchall()
-        return [(r[0], r[1], float(r[2])) for r in reversed(rows)]
+        return [(r[0], self._open_text(r[1], "history", conv, r[0]), float(r[2])) for r in reversed(rows)]
 
     def recent_messages(self) -> list[tuple[str, str, str, float]]:
         rows = self.conn.execute(
@@ -570,37 +591,27 @@ class ClientStore:
             ORDER BY h.id DESC
             """
         ).fetchall()
-        return [(r[0], r[1], r[2], float(r[3])) for r in rows]
+        return [(r[0], r[1], self._open_text(r[2], "history", r[0], r[1]), float(r[3])) for r in rows]
 
     def search_history(
         self, query: str, conv: str | None = None, limit: int = 50
     ) -> list[tuple[int, str, str, str, float]]:
-        query = query.strip()
-        if not query:
+        # Keep the plaintext out of SQLite and its indexes. Stream recent rows
+        # in the existing worker and stop as soon as enough matches are found.
+        needle = query.strip().casefold()
+        if not needle or limit < 1:
             return []
-        escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        pattern = f"%{escaped}%"
+        sql = "SELECT id, conv, sender, body, ts FROM history"
         if conv:
-            rows = self.conn.execute(
-                """
-                SELECT id, conv, sender, body, ts FROM history
-                WHERE conv=? AND body LIKE ? ESCAPE '\\'
-                ORDER BY id DESC LIMIT ?
-                """,
-                (conv, pattern, limit),
-            ).fetchall()
-        else:
-            rows = self.conn.execute(
-                """
-                SELECT id, conv, sender, body, ts FROM history
-                WHERE body LIKE ? ESCAPE '\\'
-                ORDER BY id DESC LIMIT ?
-                """,
-                (pattern, limit),
-            ).fetchall()
-        return [
-            (int(row[0]), row[1], row[2], row[3], float(row[4])) for row in rows
-        ]
+            sql += " WHERE conv=?"
+        result = []
+        for row in self.conn.execute(sql + " ORDER BY id DESC", (conv,) if conv else ()):
+            text = self._open_text(row[3], "history", row[1], row[2])
+            if needle in text.casefold():
+                result.append((int(row[0]), row[1], row[2], text, float(row[4])))
+                if len(result) >= limit:
+                    break
+        return result
 
     def save_message_status(
         self, local_id: str, conv: str, body: str, state: str
@@ -615,7 +626,7 @@ class ClientStore:
                     body=excluded.body,
                     state=excluded.state
                 """,
-                (local_id, conv, body, state, time.time()),
+                (local_id, conv, self._seal_text(body, "status", conv, local_id), state, time.time()),
             )
 
     def update_message_status(self, local_id: str, state: str) -> None:
@@ -635,7 +646,7 @@ class ClientStore:
             ORDER BY ts
             """
         ).fetchall()
-        return [(r[0], r[1], r[2], r[3], float(r[4])) for r in rows]
+        return [(r[0], r[1], self._open_text(r[2], "status", r[1], r[0]), r[3], float(r[4])) for r in rows]
 
     def save_group(self, name: str, members: list[str]) -> None:
         self.conn.execute(
@@ -930,8 +941,14 @@ class ServerStore:
         pq_sig: bytes | None,
         opks: list[bytes],
         pq_opks: list[tuple[bytes, bytes]] | None = None,
+        *,
+        device: str | None = None,
+        extra_code: str = "",
     ) -> None:
         with self.conn:
+            if device is not None:
+                from src.device import bind_device
+                bind_device(self.conn, device, username, extra_code)
             self.conn.execute(
                 "INSERT INTO users(username, ik_sign_pub, ik_dh_pub, pq_pub, pq_sig) VALUES(?,?,?,?,?)",
                 (username, ik_sign_pub, ik_dh_pub, pq_pub, pq_sig),
@@ -1332,13 +1349,11 @@ class ServerStore:
         directory = self._blob_dir(blob_id)
         directory.mkdir(parents=True, exist_ok=True)
         target = directory / "data"
-        fd = os.open(target, os.O_CREAT | os.O_RDWR, 0o600)
+        fd = os.open(target, os.O_CREAT | os.O_RDWR | BINARY, 0o600)
         try:
-            written = os.pwrite(fd, data, index * _CHUNK_STRIDE)
+            write_at(fd, data, index * _CHUNK_STRIDE)
         finally:
             os.close(fd)
-        if written != len(data):
-            raise OSError("密文写入不完整")
         with self.conn:
             self.conn.execute(
                 """
@@ -1366,9 +1381,9 @@ class ServerStore:
                 length = 0
             path = self._blob_dir(blob_id) / "data"
             if length and path.is_file():
-                fd = os.open(path, os.O_RDONLY)
+                fd = os.open(path, os.O_RDONLY | BINARY)
                 try:
-                    data = os.pread(fd, length, index * _CHUNK_STRIDE)
+                    data = read_at(fd, length, index * _CHUNK_STRIDE)
                 finally:
                     os.close(fd)
                 if len(data) == length:

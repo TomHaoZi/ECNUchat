@@ -7,6 +7,10 @@ from PySide6.QtGui import QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 
 _PATHS: dict[str, str] = {
+    "eye": '<path d="M2 12Q12-3 22 12Q12 27 2 12Z"/><circle cx="12" cy="12" r="3"/>',
+    "eye-off": '<path d="M2 12Q12-3 22 12Q12 27 2 12Z"/><path d="M3 3L21 21"/>',
+    "person": '<circle cx="12" cy="8" r="4"/><path d="M4 21c0-8 16-8 16 0"/>',
+    "key": '<circle cx="8" cy="15" r="5"/><path d="M12 12L21 3M17 7l3 3M15 9l2 2"/>',
     "chat": (
         '<path d="M21 12a8.5 8.5 0 0 1-8.5 8.5c-1.2 0-2.3-.2-3.4-.7L4 21l1.3-4.6A8.5 8.5 0 1 1 21 12z"/>'
     ),

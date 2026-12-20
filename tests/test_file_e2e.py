@@ -122,9 +122,8 @@ async def _roundtrip_and_blind(server, alice, bob, log_buffer) -> None:
     server.on_envelope = original
 
     huge = path.parent / "huge.bin"
-    with huge.open("wb") as handle:
-        handle.seek(MAX_FILE_BYTES)
-        handle.write(b"x")
+    from tests.large_file import large_test_file
+    large_test_file(huge, MAX_FILE_BYTES + 1)
     before = server.store.conn.execute("SELECT COUNT(*) FROM blobs").fetchone()[0]
     with pytest.raises(ProtocolError, match="8GiB"):
         await alice.send_file(str(huge), peer="bob")

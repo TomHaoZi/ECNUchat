@@ -9,12 +9,14 @@ import logging
 import os
 import re
 import sys
+import time
 from typing import Any
 
 import websockets
 from websockets.exceptions import ConnectionClosed
 
 from src.attachments import AttachmentError, cipher_len, expected_chunks
+from src.device import prepare_devices, verify_proof
 from src.groups import (
     verify_group_state_sig,
     verify_state_transition,
@@ -141,12 +143,18 @@ class RequestSocket:
 
 
 class ChatServer:
-    def __init__(self, store: ServerStore) -> None:
+    def __init__(self, store: ServerStore, *, require_device: bool = False) -> None:
         self.store = store
+        self.require_device = require_device
+        if require_device:
+            prepare_devices(store.conn)
         self.online: dict[str, Any] = {}
-        self.pending_challenge: dict[int, tuple[str, bytes]] = {}
+        self.pending_challenge: dict[int, tuple[str, bytes, float]] = {}
 
     async def handler(self, ws: Any) -> None:
+        if not self.require_device and ws.remote_address[0] not in ("127.0.0.1", "::1"):
+            await ws.close(1008, "Local development only")
+            return
         socket = RequestSocket(ws)
         username: str | None = None
         try:
@@ -207,6 +215,7 @@ class ChatServer:
         except ConnectionClosed:
             pass
         finally:
+            self.pending_challenge.pop(id(socket), None)
             if username and self.online.get(username) is socket:
                 del self.online[username]
                 log.info("offline user=%s", username)
@@ -214,6 +223,15 @@ class ChatServer:
 
     async def dispatch(self, ws: Any, username: str | None, msg: dict[str, Any]) -> str | None:
         typ = msg.get("type")
+        if username is not None and typ in {"register", "login", "device_nonce"}:
+            raise ProtocolError("请先断开已登录的会话")
+        if typ == "device_nonce" and self.require_device:
+            name = msg.get("username", "")
+            validate_username(name)
+            nonce = os.urandom(32)
+            self.pending_challenge[id(ws)] = ("register:" + name, nonce, time.monotonic() + 45)
+            await ws.send(dumps({"type": "device_nonce_ok", "nonce": b64e(nonce)}))
+            return None
         if typ == "register":
             return await self.on_register(ws, msg)
         if typ == "login":
@@ -270,6 +288,12 @@ class ChatServer:
     async def on_register(self, ws: Any, msg: dict[str, Any]) -> str | None:
         username = msg.get("username", "")
         validate_username(username)
+        device = None
+        if self.require_device:
+            pending = self.pending_challenge.pop(id(ws), None)
+            if not pending or pending[0] != "register:" + username or pending[2] <= time.monotonic():
+                raise ProtocolError("请先完成设备验证")
+            device = verify_proof(msg, pending[1], b64d(msg.get("ik_sign_pub")) or b"")
         if self.store.user_exists(username):
             await ws.send(dumps(error_msg("用户名已存在")))
             return None
@@ -328,6 +352,8 @@ class ChatServer:
             pq_sig,
             opk_bytes,
             pq_opks,
+            device=device,
+            extra_code=msg.get("extra_code", ""),
         )
         await self._bind(ws, username)
         await ws.send(dumps({"type": "register_ok", "username": username}))
@@ -349,14 +375,14 @@ class ChatServer:
         sig = msg.get("signature")
         if not sig:
             challenge = os.urandom(32)
-            self.pending_challenge[id(ws)] = (name, challenge)
+            self.pending_challenge[id(ws)] = (name, challenge, time.monotonic() + 45)
             await ws.send(
                 dumps({"type": "login_challenge", "challenge": b64e(challenge)})
             )
             log.info("login_challenge user=%s", name)
             return username
         pending = self.pending_challenge.pop(id(ws), None)
-        if not pending or pending[0] != name:
+        if not pending or pending[0] != name or pending[2] <= time.monotonic():
             await ws.send(dumps(error_msg("没有对应的登录挑战")))
             return username
         from cryptography.exceptions import InvalidSignature
@@ -372,6 +398,11 @@ class ChatServer:
         except (InvalidSignature, ProtocolError):
             await ws.send(dumps(error_msg("登录验签失败")))
             return username
+        if self.require_device:
+            device = verify_proof(msg, pending[1], user[0])
+            if not self.store.conn.execute("SELECT 1 FROM device_accounts WHERE username=? AND device=?",
+                                           (name, device)).fetchone():
+                raise ProtocolError("此账号已绑定另一台设备")
         await self._bind(ws, name)
         await ws.send(dumps({"type": "login_ok", "username": name}))
         log.info("login user=%s", name)
@@ -1164,6 +1195,8 @@ class ChatServer:
 
 
 async def run_server(host: str, port: int, db_path: str) -> None:
+    if host not in ("localhost", "127.0.0.1", "::1"):
+        raise ValueError("开发服务器仅限本机，公网部署请使用 src.native_service")
     store = ServerStore(db_path)
     server = ChatServer(store)
     log.info("%s 监听 %s:%s db=%s", PROJECT_NAME, host, port, db_path)

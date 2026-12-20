@@ -1,0 +1,26 @@
+ECNUchat desktop 0.9.0
+The application is licensed under the MIT License. See LICENSE.
+Source and build instructions
+https://github.com/TomHaoZi/ECNUchat/tree/codex/native-desktop
+
+This distribution uses dynamically linked Qt 6, PySide6 and Shiboken6
+6.12.1 from The Qt Company and contributors under the GNU LGPL version 3.
+This distribution may include the FFmpeg shared libraries provided with
+Qt Multimedia under the GNU LGPL version 2.1 or later. These libraries
+remain replaceable. You can modify or replace them for your own use and
+reverse engineer to debug such modifications. Rebuild and locally sign
+your modified app where required by the operating system.
+
+The licenses directory contains the GNU license texts and upstream
+notices. Corresponding upstream source code and build information
+https://download.qt.io/archive/qt/6.12/6.12.1/
+https://download.qt.io/official_releases/QtForPython/
+https://code.qt.io/cgit/pyside/pyside-setup.git/
+https://doc.qt.io/qt-6/qtmultimedia-index.html
+https://ffmpeg.org/releases/
+https://www.python.org/downloads/source/
+https://pyinstaller.org/en/stable/license.html
+
+Other bundled components include CPython, cryptography, OpenSSL,
+websockets, rich, keyring, their runtime dependencies and the
+PyInstaller bootloader. See the included notices for their terms.

@@ -14,6 +14,8 @@ import hashlib
 import json
 import os
 import shutil
+import ssl
+from urllib.parse import urlsplit
 import time
 import uuid
 import sys
@@ -23,6 +25,7 @@ from typing import Any
 
 import websockets
 from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from rich.console import Console
 from rich.panel import Panel
 from rich.text import Text
@@ -70,6 +73,8 @@ from src.attachments import (
     resolve_rel,
     seal_path,
 )
+from src.pio import BINARY, write_at
+from src.device import sign_proof
 from src.voice import (
     MAX_VOICE_MS,
     MIN_VOICE_MS,
@@ -178,6 +183,12 @@ class CommandResult:
     overlay: str | None = None
 
 
+class _DirectConnect(websockets.connect):
+    """Stay on the configured endpoint, including during the HTTP upgrade."""
+    def process_redirect(self, exc: Exception) -> Exception:
+        return exc
+
+
 @dataclass
 class ChatEngine:
     username: str
@@ -232,30 +243,34 @@ class ChatEngine:
     def open(cls, username: str, password: str, db_path: str) -> ChatEngine:
         validate_username(username)
         store = ClientStore(db_path)
-        if store.exists():
-            identity = store.unlock(password)
-            if identity.username != username:
-                raise RuntimeError("本地身份与 --user 不一致")
-        else:
-            identity = generate_identity(username)
-            store.create(password, identity)
-        engine = cls(
-            username=username,
-            password=password,
-            store=store,
-            identity=identity,
-        )
-        engine.groups = store.load_groups()
-        engine.threads = store.load_threads()
-        engine._sign_queue = engine._load_sign_queue()
-        clear_playback_files(store.path)
-        for name in engine.groups:
-            engine.group_chain[name] = store.load_group_chain(name)
-        for peer in store.list_sessions():
-            state = store.load_session(peer)
-            if state:
-                engine.sessions[peer] = state
-        return engine
+        try:
+            if store.exists():
+                identity = store.unlock(password)
+                if identity.username != username:
+                    raise RuntimeError("本地身份与所选账号不一致")
+            else:
+                identity = generate_identity(username)
+                store.create(password, identity)
+            engine = cls(
+                username=username,
+                password=password,
+                store=store,
+                identity=identity,
+            )
+            engine.groups = store.load_groups()
+            engine.threads = store.load_threads()
+            engine._sign_queue = engine._load_sign_queue()
+            clear_playback_files(store.path)
+            for name in engine.groups:
+                engine.group_chain[name] = store.load_group_chain(name)
+            for peer in store.list_sessions():
+                state = store.load_session(peer)
+                if state:
+                    engine.sessions[peer] = state
+            return engine
+        except Exception:
+            store.close()
+            raise
 
     def persist(self) -> None:
         self.store.save_identity(self.identity)
@@ -334,21 +349,31 @@ class ChatEngine:
             raise ProtocolError(f"响应类型错误：{result.get('type')}")
         return result
 
-    async def connect(self, uri: str) -> None:
+    async def connect(self, uri: str, *, device: Ed25519PrivateKey | None = None,
+                      extra_code: str = "", tls: ssl.SSLContext | None = None) -> None:
+        target = urlsplit(uri)
+        if target.scheme == "wss":
+            if device is None or tls is None or not tls.check_hostname or tls.verify_mode != ssl.CERT_REQUIRED:
+                raise ProtocolError("公网连接需要已验证的服务器和本机设备密钥")
+        elif (target.scheme != "ws" or target.hostname not in ("localhost", "127.0.0.1", "::1")
+              or target.username is not None or tls is not None):
+            raise ProtocolError("远程服务只允许加密连接")
         # 密文压不下去。默认的 permessage-deflate 会把大视频拖慢一个数量级。
-        self.ws = await websockets.connect(uri, max_size=MAX_BLOB_FRAME, compression=None)
+        self.ws = await _DirectConnect(uri, max_size=MAX_BLOB_FRAME, compression=None, proxy=None,
+                                       open_timeout=10, close_timeout=3,
+                                       **({"ssl": tls} if tls is not None else {}))
         self.connected = True
         self._tasks.append(asyncio.create_task(self._reader()))
         self._tasks.append(asyncio.create_task(self._processor()))
         registered = self.store.load_peer("__registered__")
         if registered:
-            await self._login()
+            await self._login(device)
         else:
             try:
-                await self._register()
+                await self._register(device, extra_code)
             except ProtocolError as exc:
                 if "已存在" in str(exc):
-                    await self._login()
+                    await self._login(device)
                 else:
                     raise
             self.store.save_peer(
@@ -462,35 +487,38 @@ class ChatEngine:
         self.store.save_identity(self.identity)
         await self._push_prekeys(opk_created, pq_created)
 
-    async def _register(self) -> None:
-        await self.request(
-            {
-                "type": "register",
-                "username": self.username,
-                "ik_sign_pub": b64e(self.identity.ik_sign_pub),
-                "ik_dh_pub": b64e(self.identity.ik_dh_pub),
-                "spk_pub": b64e(self.identity.spk.pub),
-                "spk_sig": b64e(self.identity.spk.signature),
-                "spk_created": self.identity.spk.created,
-                "opks": [b64e(o.pub) for o in self.identity.opks],
-                "pq_pub": b64e(self.identity.pq_pub),
-                "pq_sig": b64e(self.identity.pq_sig),
-                "pq_opks": [
-                    {"pub": b64e(item.pub), "sig": b64e(item.signature)}
-                    for item in self.identity.pq_opks
-                ],
-            },
-            "register_ok",
-        )
+    async def _register(self, device: Ed25519PrivateKey | None = None, extra_code: str = "") -> None:
+        packet = {
+            "type": "register",
+            "username": self.username,
+            "ik_sign_pub": b64e(self.identity.ik_sign_pub),
+            "ik_dh_pub": b64e(self.identity.ik_dh_pub),
+            "spk_pub": b64e(self.identity.spk.pub),
+            "spk_sig": b64e(self.identity.spk.signature),
+            "spk_created": self.identity.spk.created,
+            "opks": [b64e(o.pub) for o in self.identity.opks],
+            "pq_pub": b64e(self.identity.pq_pub),
+            "pq_sig": b64e(self.identity.pq_sig),
+            "pq_opks": [
+                {"pub": b64e(item.pub), "sig": b64e(item.signature)}
+                for item in self.identity.pq_opks
+            ],
+        }
+        if device is not None:
+            challenge = await self.request({"type": "device_nonce", "username": self.username}, "device_nonce_ok")
+            if extra_code:
+                packet["extra_code"] = extra_code
+            packet = sign_proof(packet, b64d(challenge["nonce"]) or b"", device, self.identity.ik_sign_priv)
+        await self.request(packet, "register_ok")
 
-    async def _login(self) -> None:
+    async def _login(self, device: Ed25519PrivateKey | None = None) -> None:
         chal = await self.request({"type": "login", "username": self.username}, "login_challenge")
         challenge = b64d(chal["challenge"]) or b""
         sig = sign_bytes(self.identity.ik_sign_priv, challenge)
-        await self.request(
-            {"type": "login", "username": self.username, "signature": b64e(sig)},
-            "login_ok",
-        )
+        packet = {"type": "login", "username": self.username, "signature": b64e(sig)}
+        if device is not None:
+            packet = sign_proof(packet, challenge, device, self.identity.ik_sign_priv)
+        await self.request(packet, "login_ok")
 
     async def _reader(self) -> None:
         try:
@@ -1476,7 +1504,7 @@ class ChatEngine:
         failed: list[BaseException] = []
         slots = asyncio.Semaphore(CHUNK_WINDOW)
         hasher = hashlib.sha256()
-        fd = os.open(src, os.O_RDONLY)
+        fd = os.open(src, os.O_RDONLY | BINARY)
         in_flight: list[asyncio.Task] = []
 
         def read_and_hash(index: int) -> bytes:
@@ -1944,6 +1972,7 @@ class ChatEngine:
                 view["can_save"] = self._media_save_allowed(conv, str(view.get("mime") or ""))
                 if (
                     view.get("media") == "image"
+                    and self._privacy_level(conv) != "high"
                     and view.get("id")
                     and int(view.get("size") or 0) <= IMAGE_PREVIEW_LIMIT
                 ):
@@ -2024,11 +2053,11 @@ class ChatEngine:
             handle.truncate(meta.size)
         got = 0
         lock = asyncio.Lock()
-        out = os.open(dest, os.O_RDWR)
+        out = os.open(dest, os.O_RDWR | BINARY)
 
         def write_piece(index: int, ciphertext: bytes) -> int:
             piece = decrypt_chunk(meta, index, ciphertext)
-            os.pwrite(out, piece, index * FILE_PLAIN_CHUNK)
+            write_at(out, piece, index * FILE_PLAIN_CHUNK)
             return len(piece)
 
         async def one(index: int) -> None:

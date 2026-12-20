@@ -83,7 +83,7 @@ def test_login_and_modern_chat_window() -> None:
     qt = app()
     login = LoginDialog()
     assert PROJECT_NAME in login.windowTitle()
-    assert login.username.text() == "alice"
+    assert not login.username.text() and not login.password.text()
 
     worker = FakeWorker()
     window = MainWindow(worker, snapshot())
@@ -97,8 +97,9 @@ def test_login_and_modern_chat_window() -> None:
         [{"sender": "bob", "body": "你好爱丽丝", "ts": time.time()}],
     )
     qt.processEvents()
-    assert "双棘轮代数 2" in window.chat_subtitle.text()
-    assert "AAAA BBBB" in window.chat_subtitle.text()
+    assert "双棘轮代数 2" in window.info_button.toolTip()
+    assert "AAAA BBBB" in window.info_button.toolTip()
+    assert "端到端加密" in window.chat_subtitle.text()
     assert "failed-1" in window.bubbles
 
     window.composer.setPlainText("快速乐观发送")
@@ -526,9 +527,8 @@ def test_large_video_preview_and_receive_progress(tmp_path) -> None:
     assert "MB" in window.file_preview.meta.text()
     window._clear_staged()
     huge = tmp_path / "too-big.mp4"
-    with huge.open("wb") as handle:
-        handle.seek(8 * 1024 * 1024 * 1024)
-        handle.write(b"x")
+    from tests.large_file import large_test_file
+    large_test_file(huge, 8 * 1024 * 1024 * 1024 + 1)
     window._stage_path(str(huge))
     qt.processEvents()
     assert window._staged is None
@@ -867,7 +867,7 @@ def test_voice_call_overlay_answers_and_hangs_up() -> None:
     window.show()
     window.open_conversation("dm:bob")
     qt.processEvents()
-    assert "双棘轮代数 2" in window.chat_subtitle.text()
+    assert "双棘轮代数 2" in window.info_button.toolTip()
     assert window.call_button.isVisible()
     assert window.call_button.toolTip() == "语音通话"
 
