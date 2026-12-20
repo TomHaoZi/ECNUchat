@@ -28,7 +28,7 @@ def check_install(app, *, with_server=False) -> int:
 
     view = LoginDialog()
     view.resize(980, 620)
-    if (app.windowIcon().isNull() or not MARK.is_file() or not view.illustration.art.isValid()
+    if (app.windowIcon().isNull() or not MARK.is_file() or view.illustration.art.isNull()
             or view.grab().isNull() or not MLKEM_SUPPORTED or _system_store().priority <= 0):
         return 11
     if QAudioFormat is None or QtAudio.Error.NoError.value != 0 or not QVideoWidget or not QMediaPlayer:

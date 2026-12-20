@@ -15,6 +15,8 @@
 
 ![首次创建账号](docs/native/register.png)
 
+登录和注册页使用华东师范大学普陀校区[理科大楼与丽娃河的校园插画](docs/native/campus.md)。插画随客户端安装。竖向窗口会在表单上方展示插画，空间不足时会优先保留表单。
+
 **请保留本机密钥和账号数据。** 账号绑定当前系统用户的设备密钥，口令用于本地解锁。当前不支持换机恢复、忘记口令找回或多台电脑共用同一账号。第二个账号需要管理员为这台设备和指定的新用户名签发单次授权码。
 
 ## 功能与代码
@@ -24,7 +26,7 @@ ECNUchat/
 ├── src/
 │   ├── gui/
 │   │   ├── app.py · login_dialog.py      连接、注册、登录、账号锁
-│   │   ├── assets/river.svg               登录页矢量插图
+│   │   ├── assets/ecnu-science-building.png  理科大楼登录背景
 │   │   ├── main_window.py · chat_view.py  会话、消息、文件确认和媒体预览
 │   │   ├── people.py · app_pages.py       好友、群申请、朋友圈、设置
 │   │   ├── call_audio.py · voice_bar.py   通话和录音

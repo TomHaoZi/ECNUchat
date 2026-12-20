@@ -51,7 +51,7 @@ def audit(bundle: Path, *, connected: bool) -> None:
                       "src.gui.self_check", "src.store", "src.prekeys"):
         if component not in modules:
             raise RuntimeError(f"Missing client component: {component}")
-    for asset in ("river.svg", "logo-mark.png", "notice.txt", "lgpl-3.0-only.txt", "multimedia"):
+    for asset in ("ecnu-science-building.png", "logo-mark.png", "notice.txt", "lgpl-3.0-only.txt", "multimedia"):
         if not any(asset in name for name in names):
             raise RuntimeError(f"Missing asset: {asset}")
 

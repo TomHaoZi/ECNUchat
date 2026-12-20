@@ -13,7 +13,7 @@ from check_bundle import audit
 
 ROOT = Path(__file__).resolve().parents[1]
 UPGRADE = "21CBFB88-A233-47DC-A153-6AC5264D8D74"
-VERSION = "0.9.0"
+VERSION = "0.9.1"
 REGISTRY = r"Software\ECNUchat\Desktop\Components"
 
 

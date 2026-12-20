@@ -16,7 +16,7 @@ if not darwin and sys.platform != "win32":
     raise RuntimeError("Build on Windows x64 or macOS")
 datas = [
     (icon_path, "prospectus"),
-    (str(root / "src/gui/assets/river.svg"), "src/gui/assets"),
+    (str(root / "src/gui/assets/ecnu-science-building.png"), "src/gui/assets"),
     (str(root / "desktop/NOTICE.txt"), "."),
     (str(root / "desktop/licenses/*.txt"), "licenses"),
     (str(root / "LICENSE"), "."),
@@ -77,11 +77,11 @@ exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="ECNUchat", debug=Fals
 coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name="ECNUchat")
 if darwin:
     app = BUNDLE(coll, name="ECNUchat.app", icon=icon_path,
-                 bundle_identifier="org.ecnuchat.desktop", version="0.9.0",
+                 bundle_identifier="org.ecnuchat.desktop", version="0.9.1",
                  info_plist={
                      "CFBundleDisplayName": "ECNUchat",
-                     "CFBundleShortVersionString": "0.9.0",
-                     "CFBundleVersion": "90",
+                     "CFBundleShortVersionString": "0.9.1",
+                     "CFBundleVersion": "91",
                      "NSHighResolutionCapable": True,
                      "NSMicrophoneUsageDescription": "ECNUchat 使用麦克风录制语音消息和进行语音通话。",
                      "LSMinimumSystemVersion": "14.0",

@@ -5,10 +5,9 @@ from pathlib import Path
 import re
 
 from PySide6.QtCore import Qt, Signal, QRectF
-from PySide6.QtGui import QIcon, QPainter
-from PySide6.QtSvg import QSvgRenderer
+from PySide6.QtGui import QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit,
+    QApplication, QBoxLayout, QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit,
     QProgressBar, QPushButton, QVBoxLayout, QWidget,
 )
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -21,13 +20,15 @@ from src.gui.theme import stylesheet
 from src.protocol import ProtocolError, validate_username
 
 MARK = Path(__file__).resolve().parents[2] / "prospectus" / "logo-mark.png"
+CAMPUS = Path(__file__).with_name("assets") / "ecnu-science-building.png"
 
 
-class RiverView(QWidget):
-    """Scalable illustration kept out of the tab order on smaller screens."""
+class CampusBackdrop(QWidget):
+    """Keep the two Science Building towers in view as the window changes shape."""
     def __init__(self):
         super().__init__()
-        self.art = QSvgRenderer(str(Path(__file__).with_name("assets") / "river.svg"), self)
+        self.art = QPixmap(str(CAMPUS))
+        self.setAccessibleName("华东师范大学理科大楼与丽娃河")
         row = QHBoxLayout(self)
         row.setContentsMargins(32, 30, 20, 0)
         row.setSpacing(11)
@@ -39,13 +40,22 @@ class RiverView(QWidget):
         text.setObjectName("wordmark")
         row.addWidget(text, 1, Qt.AlignmentFlag.AlignTop)
 
+    def source_rect(self) -> QRectF:
+        """Crop in source pixels, leaving sky for the wordmark above the roofs."""
+        if self.art.isNull() or self.size().isEmpty():
+            return QRectF()
+        w, h = self.art.width(), self.art.height()
+        scale = min(w / self.width(), h / self.height())
+        sw, sh = min(w, self.width() * scale), min(h, self.height() * scale)
+        # The towers sit slightly right of centre. Keep sky above the paper
+        # plane when possible, with the podium at 64% of the original height.
+        top = max(.64 * h - sh, min(.14 * h, (h - sh) * .35))
+        return QRectF((w - sw) * .58, top, sw, sh)
+
     def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        scale = max(self.width() / 540, self.height() / 670)
-        w, h = 540 * scale, 670 * scale
-        self.art.render(painter, QRectF((self.width() - w) / 2, (self.height() - h) / 2, w, h))
-        painter.end()
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            painter.drawPixmap(QRectF(self.rect()), self.art, self.source_rect())
 
 
 class LoginDialog(QDialog):
@@ -92,7 +102,7 @@ class LoginDialog(QDialog):
         root = QHBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
-        self.illustration = RiverView()
+        self.illustration = CampusBackdrop()
         root.addWidget(self.illustration, 1)
         form = QWidget()
         form.setMinimumWidth(366)
@@ -199,9 +209,16 @@ class LoginDialog(QDialog):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        wide = self.width() >= 760
-        self.illustration.setVisible(wide)
-        self.brand.setVisible(not wide and self.height() >= 570)
+        w, h = self.width(), self.height()
+        # Preserve the full form, including the extra-account authorization field.
+        header = min(h - self.minimumHeight(), w * 4 // 5)
+        stacked = h >= 1.2 * w and header >= max(290, .6 * w)
+        show_art = (w >= 760 or stacked) and not self.illustration.art.isNull()
+        direction = QBoxLayout.Direction
+        self.layout().setDirection(direction.TopToBottom if stacked else direction.LeftToRight)
+        self.illustration.setMaximumSize(w if stacked else h * 5 // 4, header if stacked else h)
+        self.illustration.setVisible(show_art)
+        self.brand.setVisible(not show_art and h >= 570)
 
     def _toggle_password(self, visible):
         self.show_password.setIcon(icon("eye-off" if visible else "eye", "#5e768e", 18, self.devicePixelRatioF()))

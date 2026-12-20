@@ -93,7 +93,7 @@ def test_desktop_and_narrow_layout(tmp_path):
     dialog.resize(1024, 650)
     dialog.show()
     app.processEvents()
-    assert dialog.illustration.isVisible() and dialog.illustration.art.isValid()
+    assert dialog.illustration.isVisible() and not dialog.illustration.art.isNull()
     assert dialog.password.width() == 320
     dialog.add_account.click()
     dialog.resize(400, 600)
@@ -125,6 +125,46 @@ def test_desktop_and_narrow_layout(tmp_path):
     app.processEvents()
     assert window.sidebar.isVisible() and window.menu_button.isVisible()
     window.close()
+
+
+def test_science_building_fits_login_and_keeps_both_towers_in_view():
+    from PySide6.QtCore import QRectF
+
+    app = QApplication.instance() or QApplication([])
+    dialog = LoginDialog()
+    dialog.resize(984, 626)
+    dialog.show()
+    app.processEvents()
+    campus = dialog.illustration
+    art = campus.art
+    assert not art.isNull() and art.width() >= 984 and art.height() >= 1252
+    # Both towers, including their roofs and the podium, in the original artwork.
+    towers = QRectF(.30 * art.width(), .32 * art.height(), .48 * art.width(), .32 * art.height())
+    for width, height in [(984, 626), (760, 850), (760, 979), (760, 980), (760, 1120),
+                          (1600, 640), (420, 900), (400, 840), (984, 626)]:
+        dialog.resize(width, height)
+        app.processEvents()
+        assert campus.isVisible() and not dialog.brand.isVisible()
+        source = campus.source_rect()
+        assert QRectF(art.rect()).contains(source) and source.contains(towers)
+        assert abs(source.width() / source.height() - campus.width() / campus.height()) < 1e-5
+        button = dialog.import_service
+        assert button.isVisible() and not campus.geometry().intersects(
+            button.rect().translated(button.mapTo(dialog, button.rect().topLeft())))
+        assert not campus.grab().isNull()
+    dialog.close()
+
+
+def test_login_still_works_without_the_campus_image(monkeypatch, tmp_path):
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr("src.gui.login_dialog.CAMPUS", tmp_path / "missing.png")
+    dialog = LoginDialog()
+    dialog.resize(984, 626)
+    dialog.show()
+    app.processEvents()
+    assert not dialog.illustration.isVisible() and dialog.brand.isVisible()
+    assert dialog.import_service.isVisible() and dialog.import_service.isEnabled()
+    dialog.close()
 
 
 def test_private_thread_hides_previews_and_checks_the_right_identity(tmp_path):
