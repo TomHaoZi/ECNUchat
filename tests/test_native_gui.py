@@ -140,13 +140,15 @@ def test_science_building_fits_login_and_keeps_both_towers_in_view():
     assert not art.isNull() and art.width() >= 984 and art.height() >= 1252
     # Both towers, including their roofs and the podium, in the original artwork.
     towers = QRectF(.30 * art.width(), .32 * art.height(), .48 * art.width(), .32 * art.height())
-    for width, height in [(984, 626), (760, 850), (760, 979), (760, 980), (760, 1120),
-                          (1600, 640), (420, 900), (400, 840), (984, 626)]:
+    plane = QRectF(.835 * art.width(), .17 * art.height(), .08 * art.width(), .04 * art.height())
+    for width, height in [(984, 626), (760, 650), (760, 680), (760, 850), (760, 979),
+                          (760, 980), (760, 1120), (1600, 640), (420, 900), (400, 840), (984, 626)]:
         dialog.resize(width, height)
         app.processEvents()
         assert campus.isVisible() and not dialog.brand.isVisible()
         source = campus.source_rect()
         assert QRectF(art.rect()).contains(source) and source.contains(towers)
+        assert source.contains(plane) or not source.intersects(plane)
         assert abs(source.width() / source.height() - campus.width() / campus.height()) < 1e-5
         button = dialog.import_service
         assert button.isVisible() and not campus.geometry().intersects(

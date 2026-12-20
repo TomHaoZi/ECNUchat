@@ -30,7 +30,6 @@ class CampusBackdrop(QWidget):
         self.art = QPixmap(str(CAMPUS))
         self.setAccessibleName("华东师范大学理科大楼与丽娃河")
         row = QHBoxLayout(self)
-        row.setContentsMargins(32, 30, 20, 0)
         row.setSpacing(11)
         brand = QLabel()
         brand.setPixmap(QIcon(str(MARK)).pixmap(38, 38))
@@ -40,6 +39,12 @@ class CampusBackdrop(QWidget):
         text.setObjectName("wordmark")
         row.addWidget(text, 1, Qt.AlignmentFlag.AlignTop)
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        # Move the name below the leaves when the side panel is narrow.
+        narrow = self.width() < 460 and self.height() > self.width()
+        self.layout().setContentsMargins(20 if narrow else 32, 42 if narrow else 30, 20, 0)
+
     def source_rect(self) -> QRectF:
         """Crop in source pixels, leaving sky for the wordmark above the roofs."""
         if self.art.isNull() or self.size().isEmpty():
@@ -47,10 +52,15 @@ class CampusBackdrop(QWidget):
         w, h = self.art.width(), self.art.height()
         scale = min(w / self.width(), h / self.height())
         sw, sh = min(w, self.width() * scale), min(h, self.height() * scale)
-        # The towers sit slightly right of centre. Keep sky above the paper
-        # plane when possible, with the podium at 64% of the original height.
+        # Frame the towers just right of centre and keep the plane's wings intact.
+        left = (w - sw) * .58
+        if sw >= .70 * w:
+            left = max(left, .94 * w - sw)
+        else:
+            left = min(left, .815 * w - sw)
+        # Leave sky above the roofs, with the podium at 64% of the image.
         top = max(.64 * h - sh, min(.14 * h, (h - sh) * .35))
-        return QRectF((w - sw) * .58, top, sw, sh)
+        return QRectF(left, top, sw, sh)
 
     def paintEvent(self, event):
         with QPainter(self) as painter:
