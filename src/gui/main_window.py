@@ -42,7 +42,8 @@ from PySide6.QtWidgets import (
 
 import src.gui.widgets as gui_widgets
 from src import PROJECT_NAME
-from src.gui.app_pages import DropboxBoard, MomentBoard, MomentComposer, PeoplePanel, ProfileSettings
+from src.gui.app_pages import PeoplePanel, ProfileSettings
+from src.gui.moments import MomentBoard
 from src.attachments import MAX_FILE_BYTES, format_size, guess_mime, media_kind
 from src.protocol import ProtocolError, validate_group_name
 from src.gui.chat_view import ConvItem, ConversationList, MessageList, group_flags
@@ -404,8 +405,8 @@ class MainWindow(QMainWindow):
         rail.addSpacing(12)
         self.rail_buttons = []
         for i, (name, label) in enumerate((("chat", "消息"), ("contacts", "联系人"),
-                                           ("moments", "朋友圈"), ("box", "文件"), ("settings", "设置"))):
-            if i == 4:
+                                           ("moments", "朋友圈"), ("settings", "设置"))):
+            if i == 3:
                 rail.addStretch()
             btn = NavButton(name)
             btn.setToolTip(label)
@@ -536,35 +537,13 @@ class MainWindow(QMainWindow):
         contacts_layout.addWidget(self.people_panel)
         contacts_layout.addWidget(self.contacts, 1)
 
-        self.page_moments = MomentComposer()
-        self.page_moments.postRequested.connect(
-            lambda body, image, visibility: self.worker.submit(
-                "moment_post", body=body, image=image, visibility=visibility
-            )
-        )
-        self.page_box = QWidget()
-        box_layout = QVBoxLayout(self.page_box)
-        box_layout.setContentsMargins(8, 4, 8, 8)
-        box_button = QPushButton("发送文件")
-        box_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        box_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        box_button.clicked.connect(self._attach)
-        box_layout.addWidget(box_button, alignment=Qt.AlignmentFlag.AlignLeft)
-        box_layout.addStretch(1)
-
         self.page_settings = self._build_settings()
 
         self.pages = QWidget()
         pages_layout = QVBoxLayout(self.pages)
         pages_layout.setContentsMargins(0, 0, 0, 0)
-        self._stack = [
-            self.page_chat,
-            self.page_contacts,
-            self.page_moments,
-            self.page_box,
-            self.page_settings,
-        ]
-        for page in self._stack:
+        self._side_pages = {0: self.page_chat, 1: self.page_contacts, 3: self.page_settings}
+        for page in self._side_pages.values():
             pages_layout.addWidget(page)
         self.menu_panel = self._build_menu()
         self.side_stack = QStackedWidget()
@@ -575,8 +554,6 @@ class MainWindow(QMainWindow):
         self.side_stack.addWidget(self.menu_panel)
         side.addWidget(self.side_stack, 1)
         self.page_contacts.hide()
-        self.page_moments.hide()
-        self.page_box.hide()
         self.page_settings.hide()
         self.splitter.addWidget(self.sidebar)
 
@@ -708,6 +685,15 @@ class MainWindow(QMainWindow):
         chat_layout.addWidget(self.composer_bar)
         self.composer.installEventFilter(self)
         self.moment_board = MomentBoard()
+        body.addWidget(self.moment_board, 1)
+        self.moment_board.backClicked.connect(lambda: self._leave_moments(0))
+        self.moment_board.contactsClicked.connect(lambda: self._leave_moments(1))
+        self.moment_board.settingsClicked.connect(lambda: self._leave_moments(3))
+        self.moment_board.composer.postRequested.connect(
+            lambda body, image, visibility: self.worker.submit(
+                "moment_post", body=body, image=image, visibility=visibility
+            )
+        )
         self.moment_board.likeClicked.connect(
             lambda moment_id: self.worker.submit("moment_like", id=moment_id)
         )
@@ -717,15 +703,7 @@ class MainWindow(QMainWindow):
         self.moment_board.deleteClicked.connect(
             lambda moment_id: self.worker.submit("moment_delete", id=moment_id)
         )
-        self.drop_board = DropboxBoard()
-        self.drop_board.openRequested.connect(
-            lambda path: QDesktopServices.openUrl(QUrl.fromLocalFile(path)) if path else None
-        )
-        self.main_stack = QStackedWidget()
-        self.main_stack.addWidget(self.chat)
-        self.main_stack.addWidget(self.moment_board)
-        self.main_stack.addWidget(self.drop_board)
-        self.splitter.addWidget(self.main_stack)
+        self.splitter.addWidget(self.chat)
         self.splitter.setSizes([300, 860])
         self.splitter.setStretchFactor(0, 0)
         self.splitter.setStretchFactor(1, 1)
@@ -799,8 +777,7 @@ class MainWindow(QMainWindow):
             ("chat", "聊天", 0),
             ("contacts", "联系人", 1),
             ("moments", "朋友圈", 2),
-            ("box", "文件", 3),
-            ("settings", "设置", 4),
+            ("settings", "设置", 3),
         )
         built: list[MenuRow] = []
         for icon, label, index in rows:
@@ -808,7 +785,7 @@ class MainWindow(QMainWindow):
             row.clicked.connect(lambda _checked=False, page=index: self._show_page(page))
             layout.addWidget(row)
             built.append(row)
-        self.nav_chat, self.nav_contacts, self.nav_moments, self.nav_box, self.nav_settings = built
+        self.nav_chat, self.nav_contacts, self.nav_moments, self.nav_settings = built
         layout.addStretch(1)
         return panel
 
@@ -1003,15 +980,10 @@ class MainWindow(QMainWindow):
         ):
             button.apply_colors(muted, hover)
         self.file_preview.apply_palette(palette)
-        for nav, active in (
-            (self.nav_chat, self.page_chat.isVisible()),
-            (self.nav_contacts, self.page_contacts.isVisible()),
-            (self.nav_moments, self.page_moments.isVisible()),
-            (self.nav_box, self.page_box.isVisible()),
-            (self.nav_settings, self.page_settings.isVisible()),
-        ):
+        self.moment_board.apply_palette(palette)
+        for index, nav in enumerate((self.nav_chat, self.nav_contacts, self.nav_moments, self.nav_settings)):
             nav.apply_nav(palette.accent, palette.text, muted, hover, palette.unread)
-            nav.set_active(active)
+            nav.set_active(index == self._page_index)
         self.profile_settings.apply_palette(palette.accent, palette.accent_text)
         for name, button in self.theme_buttons.items():
             chosen = name == self.theme or palette.name == name
@@ -1028,18 +1000,19 @@ class MainWindow(QMainWindow):
             self._fp.apply_palette(palette)
         self._refresh_badges()
 
+    def _leave_moments(self, index: int) -> None:
+        if self._compact:
+            self._back()
+        self._show_page(index)
+
     def _show_page(self, index: int) -> None:
         self._page_index = index
-        titles = ("消息", "联系人", "朋友圈", "文件", "设置")
+        titles = ("消息", "联系人", "朋友圈", "设置")
         self.side_title.setText(titles[index])
-        for i, page in enumerate(self._stack):
+        for i, page in self._side_pages.items():
             page.setVisible(i == index)
-        if index == 2:
-            self.main_stack.setCurrentWidget(self.moment_board)
-        elif index == 3:
-            self.main_stack.setCurrentWidget(self.drop_board)
-        else:
-            self.main_stack.setCurrentWidget(self.chat)
+        self.splitter.setVisible(index != 2)
+        self.moment_board.setVisible(index == 2)
         on_chats = index == 0
         on_contacts = index == 1
         self.menu_button.setVisible(self._compact and on_chats)
@@ -1077,6 +1050,8 @@ class MainWindow(QMainWindow):
         if self.page_contacts.isVisible():
             self.rebuild_contacts()
             self._fill_people()
+        if "profile" in data:
+            self.moment_board.set_context(self.username, data.get("profile") or {})
         if "moments" in data:
             self.moment_board.set_moments(list(data.get("moments") or []))
         conv = self.current_conv or ""
@@ -1084,8 +1059,6 @@ class MainWindow(QMainWindow):
             self.open_conversation(f"group:{conv[7:]}")
         elif conv.startswith("joining:") and conv[8:] in self.snapshot_data.get("groups", {}):
             self.open_conversation(f"group:{conv[8:]}")
-        if "dropbox" in data:
-            self.drop_board.set_items(list(data.get("dropbox") or []))
         if "profile" in data and hasattr(self, "profile_settings"):
             profile = dict(data.get("profile") or {})
             self.profile_settings.set_profile(profile)
@@ -2101,6 +2074,8 @@ class MainWindow(QMainWindow):
         self.show_toast("指纹已复制")
 
     def on_action_result(self, action: str, ok: bool, data: object) -> None:
+        if action.startswith("moment_"):
+            self.moment_board.finish(action, ok, data)
         if not ok:
             if action == "materialize_video":
                 self._opening_video = False
@@ -2904,6 +2879,9 @@ class MainWindow(QMainWindow):
         self.rebuild_conversations()
 
     def _focus_search(self) -> None:
+        if self._page_index == 2:
+            self.moment_board.focus_search()
+            return
         if self._compact and self._pane == "chat":
             self._back()
         self._show_page(0)
@@ -3001,6 +2979,7 @@ class MainWindow(QMainWindow):
     def _apply_responsive(self) -> None:
         compact = self.width() < 800
         self._compact = compact
+        self.moment_board.back_button.setVisible(compact)
         self.rail.setVisible(not compact)
         self.menu_button.setVisible(compact and self._page_index == 0)
         self.side_back.setVisible(compact and self._page_index != 0)
@@ -3010,10 +2989,10 @@ class MainWindow(QMainWindow):
         self.back_button.setVisible(compact and show_chat)
         if compact:
             self.sidebar.setVisible(not show_chat)
-            self.main_stack.setVisible(show_chat)
+            self.chat.setVisible(show_chat)
         else:
             self.sidebar.setVisible(True)
-            self.main_stack.setVisible(True)
+            self.chat.setVisible(True)
             self.back_button.setVisible(False)
 
     def showEvent(self, event) -> None:

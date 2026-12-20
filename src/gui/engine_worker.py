@@ -199,7 +199,6 @@ class EngineWorker(QThread):
             "profile": dict(engine.profile),
             "privacy": dict(engine.privacy),
             "moments": list(engine.moments),
-            "dropbox": engine.store.list_dropbox(),
             "group_incoming": list(engine.group_incoming),
             "group_outgoing": list(engine.group_outgoing),
             "group_requests": list(engine.group_requests),

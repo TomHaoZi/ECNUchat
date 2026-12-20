@@ -28,7 +28,8 @@ ECNUchat/
 │   │   ├── app.py · login_dialog.py      连接、注册、登录、账号锁
 │   │   ├── assets/ecnu-science-building.png  理科大楼登录背景
 │   │   ├── main_window.py · chat_view.py  会话、消息、文件确认和媒体预览
-│   │   ├── people.py · app_pages.py       好友、群申请、朋友圈、设置
+│   │   ├── people.py · app_pages.py       好友、群申请、设置
+│   │   ├── moments.py                     朋友圈时间线、发布与互动
 │   │   ├── call_audio.py · voice_bar.py   通话和录音
 │   │   └── engine_worker.py               网络后台任务、重连和界面更新
 │   ├── desktop_profile.py · device.py     系统密钥、设备签名、额外账号授权

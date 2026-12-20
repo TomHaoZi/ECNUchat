@@ -98,7 +98,7 @@ if darwin:
                  info_plist={
                      "CFBundleDisplayName": "ECNUchat",
                      "CFBundleShortVersionString": release,
-                     "CFBundleVersion": "94",
+                     "CFBundleVersion": "95",
                      "NSHighResolutionCapable": True,
                      "NSMicrophoneUsageDescription": "ECNUchat 使用麦克风录制语音消息和进行语音通话。",
                      "LSMinimumSystemVersion": "14.0",
