@@ -4,8 +4,8 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 
-from PySide6.QtCore import QLockFile, QObject, Qt
-from PySide6.QtGui import QFont, QIcon
+from PySide6.QtCore import QEvent, QLockFile, QObject, Qt
+from PySide6.QtGui import QFont, QIcon, QKeySequence
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -13,10 +13,13 @@ from src.desktop_profile import (
     PROFILE_NAME, Endpoint, Profiles, application_dir, installation_key,
 )
 from src.device import device_id
+from src.gui.close_dialog import CloseDialog
 from src.gui.engine_worker import ConnectionConfig, EngineWorker
 from src.gui.login_dialog import LoginDialog, MARK
 from src.gui.main_window import MainWindow
 from src.gui.theme import FONT_FAMILIES, stylesheet
+from src.gui.updates import DesktopUpdates
+from src.gui.releases import VERSION
 
 
 def trusted_profile(root: Path) -> Endpoint | None:
@@ -44,7 +47,11 @@ class AppController(QObject):
         self.worker: EngineWorker | None = None
         self.lock: QLockFile | None = None
         self.closing = False
+        self.close_dialog: CloseDialog | None = None
         self.login = self._dialog(endpoint, device)
+        self.updates = DesktopUpdates(self)
+        self.updates.installRequested.connect(self._install_update)
+        self.updates.attach(self.login)
 
     def _dialog(self, endpoint, device=None):
         profiles = None
@@ -59,6 +66,7 @@ class AppController(QObject):
             finally:
                 guard.unlock()
         login = LoginDialog(profiles, device)
+        login.installEventFilter(self)
         login.connectRequested.connect(self.connect)
         login.importRequested.connect(self.import_profile)
         return login
@@ -82,12 +90,80 @@ class AppController(QObject):
             self.login.set_error(str(exc) or "请检查连接文件和系统密钥存储")
             return
         old, self.login = self.login, next_login
+        self.updates.attach(self.login)
         self.login.show()
         old.close()
         old.deleteLater()
 
     def show(self):
         self.login.show()
+
+    def eventFilter(self, watched, event):
+        # Limit the guard to the current top-level window. Importing a profile
+        # replaces the old login window and must not count as a user exit.
+        if self.closing or watched is not (self.window or self.login):
+            return False
+        if event.type() == QEvent.Type.Close:
+            if not watched.isVisible() or self.app.isSavingSession():
+                return False
+            event.ignore()
+        elif (event.type() == QEvent.Type.KeyPress and watched is self.login
+              and event.matches(QKeySequence.StandardKey.Cancel)):
+            # QDialog normally bypasses closeEvent when Escape is pressed.
+            event.accept()
+        else:
+            return False
+        self._ask_close()
+        return True
+
+    def _ask_close(self):
+        if self.close_dialog is not None:
+            self.close_dialog.raise_()
+            self.close_dialog.activateWindow()
+            return
+        parent = self.window or self.login
+        theme = self.window.theme if self.window else "telegram_light"
+        self.close_dialog = CloseDialog(parent, theme=theme, chatting=self.window is not None)
+        self.close_dialog.finished.connect(self._finish_close)
+        self.close_dialog.open()
+
+    def _finish_close(self, result):
+        dialog, self.close_dialog = self.close_dialog, None
+        dialog.deleteLater()
+        if self.closing:
+            return
+        parent = self.window or self.login
+        if result == CloseDialog.MINIMIZE:
+            parent.showMinimized()
+        elif result == CloseDialog.DialogCode.Accepted:
+            self._exit()
+
+    def _exit(self):
+        self.closing = True
+        (self.window or self.login).close()  # Preserve call, recording and worker cleanup.
+        self.app.quit()
+
+    def _install_update(self, path):
+        if self.closing or self.close_dialog:
+            return
+        if (not self.window and self.worker and self.worker.isRunning()) or (
+                self.window and self.window.busy_for_update()):
+            QMessageBox.information(self.updates.dialog, "暂缓安装",
+                                    "请等待登录、通话、录音或文件传输结束后再安装。")
+            return
+        # A generic public installer does not include the internal server profile.
+        try:
+            profile = self.root / PROFILE_NAME
+            if not profile.exists():
+                endpoint = trusted_profile(self.root)
+                if endpoint:
+                    endpoint.save(profile)
+        except (ValueError, OSError):
+            QMessageBox.warning(self.updates.dialog, "暂缓安装", "无法保留连接配置，已暂停安装。")
+            return
+        if self.updates.open_installer(path):
+            self.updates.dialog.reject()
+            self._exit()
 
     def connect(self, config: ConnectionConfig):
         if self.worker is not None and self.worker.isRunning():
@@ -122,9 +198,20 @@ class AppController(QObject):
             self.worker.stop_async()
             self._fatal(str(exc))
             return
+        # A login can complete while the user is deciding or already minimized.
+        pending = self.close_dialog is not None
+        if pending:
+            self.close_dialog.reject()
         self.window = MainWindow(self.worker, snapshot)
-        self.window.show()
+        self.window.installEventFilter(self)
+        if self.login.isMinimized():
+            self.window.showMinimized()
+        else:
+            self.window.show()
         self.login.accept()
+        self.updates.attach(self.window)
+        if pending:
+            self._ask_close()
 
     def _unlock(self):
         if self.lock is not None:
@@ -142,6 +229,9 @@ class AppController(QObject):
 
     def shutdown(self):
         self.closing = True
+        self.updates.stop()
+        if self.close_dialog is not None:
+            self.close_dialog.reject()
         if self.worker is not None and self.worker.isRunning():
             self.worker.stop_async()
             self.worker.wait()
@@ -152,6 +242,7 @@ def application() -> QApplication:
     QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     app = QApplication([sys.argv[0]])
     app.setApplicationName("ECNUchat")
+    app.setApplicationVersion(VERSION)
     app.setOrganizationName("ECNUchat")
     app.setWindowIcon(QIcon(str(MARK)))
     app.setStyle("Fusion")
@@ -174,4 +265,5 @@ def run() -> int:
         return 1
     app.aboutToQuit.connect(controller.shutdown)
     controller.show()
+    controller.updates.start()
     return app.exec()

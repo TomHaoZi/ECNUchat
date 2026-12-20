@@ -9,12 +9,14 @@ from PyInstaller.utils.hooks import collect_submodules, copy_metadata
 from PySide6.QtCore import QLibraryInfo
 
 root = Path(SPECPATH).parent.resolve()
+release = (root / "desktop/VERSION").read_text(encoding="ascii").strip()
 sys.path.insert(0, str(root))
 icon_path = str(root / "prospectus" / "logo-mark.png")
 darwin = sys.platform == "darwin"
 if not darwin and sys.platform != "win32":
     raise RuntimeError("Build on Windows x64 or macOS")
 datas = [
+    (str(root / "desktop/VERSION"), "desktop"),
     (icon_path, "prospectus"),
     (str(root / "src/gui/assets/ecnu-science-building.png"), "src/gui/assets"),
     (str(root / "desktop/NOTICE.txt"), "."),
@@ -71,17 +73,32 @@ a = Analysis([str(root / "src/gui/__main__.py")], pathex=[str(root)],
              hooksconfig={}, runtime_hooks=[], excludes=excluded,
              noarchive=False, optimize=0)
 pyz = PYZ(a.pure)
+win_version = None
+if not darwin:
+    from PyInstaller.utils.win32 import versioninfo as vi
+    numbers = tuple(map(int, release.split("."))) + (0,)
+    info = {"CompanyName": "ECNUchat", "ProductName": "ECNUchat",
+            "FileDescription": "ECNUchat", "OriginalFilename": "ECNUchat.exe",
+            "ProductVersion": release, "FileVersion": release + ".0"}
+    win_version = vi.VSVersionInfo(
+        ffi=vi.FixedFileInfo(filevers=numbers, prodvers=numbers),
+        kids=[
+            vi.StringFileInfo([vi.StringTable("080404B0", [
+                vi.StringStruct(key, value) for key, value in info.items()])]),
+            vi.VarFileInfo([vi.VarStruct("Translation", [2052, 1200])]),
+        ],
+    )
 exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="ECNUchat", debug=False,
           bootloader_ignore_signals=False, strip=False, upx=False, console=False,
-          disable_windowed_traceback=False, icon=icon_path)
+          disable_windowed_traceback=False, icon=icon_path, version=win_version)
 coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name="ECNUchat")
 if darwin:
     app = BUNDLE(coll, name="ECNUchat.app", icon=icon_path,
-                 bundle_identifier="org.ecnuchat.desktop", version="0.9.1",
+                 bundle_identifier="org.ecnuchat.desktop", version=release,
                  info_plist={
                      "CFBundleDisplayName": "ECNUchat",
-                     "CFBundleShortVersionString": "0.9.1",
-                     "CFBundleVersion": "91",
+                     "CFBundleShortVersionString": release,
+                     "CFBundleVersion": "94",
                      "NSHighResolutionCapable": True,
                      "NSMicrophoneUsageDescription": "ECNUchat 使用麦克风录制语音消息和进行语音通话。",
                      "LSMinimumSystemVersion": "14.0",

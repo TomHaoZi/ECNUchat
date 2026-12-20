@@ -7,10 +7,13 @@ import time
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QDialog, QPushButton
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 import pytest
 
+from src.client import ChatEngine
 from src.desktop_profile import Endpoint
 from src.gui.app import AppController
 from src.native_service import initialize, listener
@@ -49,6 +52,149 @@ def wait_for(app, predicate, timeout=10):
             return
         time.sleep(.02)
     pytest.fail("Timed out waiting for desktop")
+
+
+@pytest.fixture
+def desktop(tmp_path, test_service):
+    app = QApplication.instance() or QApplication([])
+    controller = AppController(app, root=tmp_path / "client", endpoint=test_service,
+                               device=Ed25519PrivateKey.generate())
+    controller.show()
+    app.processEvents()
+    try:
+        yield controller
+    finally:
+        controller.shutdown()
+        if controller.window and controller.window.isVisible():
+            controller.window.close()
+        controller.login.close()
+        app.processEvents()
+
+
+def close_options(window):
+    QApplication.processEvents()
+    prompt = QApplication.activeModalWidget()
+    assert isinstance(prompt, QDialog) and prompt.parentWidget() is window
+    choices = {button.text(): button for button in prompt.findChildren(QPushButton)
+               if button.isVisible() and button.isEnabled()}
+    assert set(choices) == {"最小化", "退出", "取消"}
+    return prompt, choices
+
+
+def register(desktop):
+    login = desktop.login
+    login.username.setText("laptop")
+    login.password.setText("temporary test password")
+    login.confirm.setText(login.password.text())
+    login.connect_button.click()
+
+
+@pytest.mark.parametrize("action", ["取消", "escape", "return", "close"])
+def test_cancel_close_preserves_login_form_and_only_one_prompt(desktop, action):
+    login = desktop.login
+    login.username.setText("unfinished")
+    assert not login.close()
+    prompt, choices = close_options(login)
+    assert not login.close()
+    assert close_options(login)[0] is prompt
+    if action == "取消":
+        choices[action].click()
+    elif action == "close":
+        prompt.close()
+    else:
+        QTest.keyClick(prompt, Qt.Key.Key_Escape if action == "escape" else Qt.Key.Key_Return)
+    desktop.app.processEvents()
+    assert desktop.app.activeModalWidget() is None
+    assert login.isVisible() and not login.isMinimized()
+    assert login.username.text() == "unfinished" and not desktop.closing
+
+
+def test_escape_in_login_does_not_bypass_choices_and_exit_is_explicit(desktop):
+    login = desktop.login
+    QTest.keyClick(login.username, Qt.Key.Key_Escape)
+    assert login.isVisible()
+    close_options(login)[1]["最小化"].click()
+    desktop.app.processEvents()
+    assert login.isMinimized() and not desktop.closing
+    login.showNormal()
+    login.close()
+    close_options(login)[1]["退出"].click()
+    desktop.app.processEvents()
+    assert not login.isVisible() and desktop.closing
+
+
+def test_close_chat_minimize_and_cancel_keep_draft_and_session(desktop):
+    register(desktop)
+    wait_for(desktop.app, lambda: desktop.window is not None)
+    window = desktop.window
+    assert not desktop.login.isVisible() and desktop.app.activeModalWidget() is None
+    window.composer.setPlainText("未发送的草稿")
+    assert not window.close()
+    _, choices = close_options(window)
+    assert desktop.worker.isRunning() and desktop.lock.isLocked()
+    choices["最小化"].click()
+    desktop.app.processEvents()
+    assert window.isMinimized() and desktop.worker.isRunning() and desktop.lock.isLocked()
+    window.showNormal()
+    window.close()
+    close_options(window)[1]["取消"].click()
+    assert window.isVisible() and not window.isMinimized()
+    assert window.composer.toPlainText() == "未发送的草稿"
+    assert desktop.worker.isRunning() and desktop.lock.isLocked()
+    window.close()
+    close_options(window)[1]["退出"].click()
+    wait_for(desktop.app, lambda: not desktop.worker.isRunning())
+    assert not window.isVisible() and desktop.closing
+
+
+def test_receive_messages_during_close_dialog_and_while_minimized(desktop, tmp_path, test_service):
+    register(desktop)
+    wait_for(desktop.app, lambda: desktop.window is not None)
+    window = desktop.window
+    received = []
+    desktop.worker.incoming.connect(received.append)
+
+    async def until(predicate):
+        async with asyncio.timeout(10):
+            while not predicate():
+                desktop.app.processEvents()
+                await asyncio.sleep(.01)
+
+    async def exercise():
+        peer = ChatEngine.open("friend", "local test password", str(tmp_path / "friend.db"))
+        try:
+            await peer.connect(test_service.server, device=Ed25519PrivateKey.generate(),
+                               tls=test_service.context())
+            await peer.friend_request("laptop")
+            desktop.worker.submit("friend_respond", username="friend", accept=True)
+            await until(lambda: "laptop" in peer.friend_names())
+            assert not window.close()
+            _, choices = close_options(window)
+            await peer.send_text("弹窗中", peer="laptop")
+            await until(lambda: any(item.get("text") == "弹窗中" for item in received))
+            choices["最小化"].click()
+            await peer.send_text("最小化后", peer="laptop")
+            await until(lambda: any(item.get("text") == "最小化后" for item in received))
+            assert window.isMinimized() and window.unread.get("dm:friend", 0) >= 2
+        finally:
+            await peer.close()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("minimized", [True, False])
+def test_login_completing_during_close_choice_preserves_user_intent(desktop, minimized):
+    register(desktop)
+    assert not desktop.login.close()
+    if minimized:
+        close_options(desktop.login)[1]["最小化"].click()
+    wait_for(desktop.app, lambda: desktop.window is not None)
+    assert not desktop.login.isVisible() and desktop.worker.isRunning()
+    if minimized:
+        assert desktop.window.isMinimized() and desktop.app.activeModalWidget() is None
+    else:
+        close_options(desktop.window)[1]["取消"].click()
+        assert desktop.window.isVisible() and not desktop.closing
 
 
 def test_reconnect_after_long_network_loss_and_reject_an_untrusted_service(tmp_path, test_service, monkeypatch):
@@ -104,9 +250,9 @@ def test_window_login_restart_and_profile_lock(tmp_path: Path, test_service):
         controller.login.connect_button.click()
 
     def stop(controller):
+        controller.shutdown()
         if controller.window:
             controller.window.close()
-        controller.shutdown()
         controller.login.close()
         app.processEvents()
 

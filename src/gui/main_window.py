@@ -49,6 +49,7 @@ from src.gui.chat_view import ConvItem, ConversationList, MessageList, group_fla
 from src.gui.icons import icon, paint_icon
 from src.gui.people import ContactBook, PeoplePicker, build_directory, people_from_snapshot
 from src.gui.engine_worker import EngineWorker
+from src.gui.releases import VERSION
 from src.gui.logic import (
     ChatItem,
     classify_row,
@@ -314,6 +315,8 @@ class MainWindow(QMainWindow):
         self.snapshot_data = initial
         self.unread: dict[str, int] = dict(initial.get("unread", {}))
         self.bubbles: dict[str, MessageBubble] = {}
+        self._sending_ids: set[str] = set()
+        self._receiving_ids: set[str] = set()
         self.theme = str(initial.get("theme", "telegram_light"))
         if self.theme not in PALETTES:
             self.theme = "telegram"
@@ -859,6 +862,14 @@ class MainWindow(QMainWindow):
             lambda privacy: self.worker.submit("privacy_set", **dict(privacy))
         )
         layout.addWidget(self.profile_settings)
+        update_row = QHBoxLayout()
+        update_row.setContentsMargins(16, 12, 16, 0)
+        update_row.addWidget(QLabel(f"ECNUchat  {VERSION}"))
+        update_row.addStretch(1)
+        self.update_button = QPushButton("检查更新")
+        self.update_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        update_row.addWidget(self.update_button)
+        layout.addLayout(update_row)
         about = QLabel(PROJECT_NAME)
         about.setObjectName("caption")
         about.setContentsMargins(16, 18, 16, 0)
@@ -1694,6 +1705,11 @@ class MainWindow(QMainWindow):
         self._switch_anim = fade
         fade.start()
 
+    def _queue_send(self, action: str, *, local_id: str, **payload) -> None:
+        # Visible bubbles are rebuilt when switching chats. Active transfers are not.
+        self._sending_ids.add(local_id)
+        self.worker.submit(action, local_id=local_id, **payload)
+
     def send_current(self) -> None:
         if not self._connected:
             self.show_toast("连接恢复后再发送，草稿已保留")
@@ -1729,10 +1745,12 @@ class MainWindow(QMainWindow):
             state="sending",
             local_id=local_id,
         )
-        self.worker.submit("send", local_id=local_id, conv=self.current_conv, text=text)
+        self._queue_send("send", local_id=local_id, conv=self.current_conv, text=text)
         self._refresh_send()
 
     def on_message_state(self, local_id: str, state: str, error: str) -> None:
+        if state in {"accepted", "failed"}:
+            self._sending_ids.discard(local_id)
         bubble = self.bubbles.get(local_id)
         if bubble:
             bubble.set_state(state)
@@ -1754,6 +1772,10 @@ class MainWindow(QMainWindow):
             self.set_peer_typing(True, str(item.get("sender") or ""))
             return
         local_id = str(item.get("local_id") or "")
+        if local_id and item.get("kind") == "file_progress":
+            self._receiving_ids.add(local_id)
+        elif local_id:
+            self._receiving_ids.discard(local_id)
         if item.get("kind") == "file_abort":
             self._drop_live_file(local_id)
             return
@@ -2364,7 +2386,7 @@ class MainWindow(QMainWindow):
             local_id=local_id,
             attachment=attachment,
         )
-        self.worker.submit("send_voice", local_id=local_id, conv=self.current_conv, wav=wav)
+        self._queue_send("send_voice", local_id=local_id, conv=self.current_conv, wav=wav)
         if reached_limit:
             self.show_toast("已经录了 3 分钟，这段先发出去了")
 
@@ -2510,7 +2532,7 @@ class MainWindow(QMainWindow):
         name = str(staged["name"])
         mime = str(staged["mime"])
         self._clear_staged()
-        self.worker.submit(
+        self._queue_send(
             "send_file",
             local_id=local_id,
             conv=self.current_conv,
@@ -2907,14 +2929,14 @@ class MainWindow(QMainWindow):
             pcm = attachment.get("pcm")
             bubble.item.progress = 0.0
             if isinstance(pcm, (bytes, bytearray)) and pcm:
-                self.worker.submit(
+                self._queue_send(
                     "send_voice",
                     local_id=local_id,
                     conv=self.current_conv,
                     wav=pcm_to_wav(bytes(pcm)),
                 )
                 return
-            self.worker.submit(
+            self._queue_send(
                 "send_file",
                 local_id=local_id,
                 conv=self.current_conv,
@@ -2926,7 +2948,7 @@ class MainWindow(QMainWindow):
             return
         if attachment:
             bubble.item.progress = 0.0
-            self.worker.submit(
+            self._queue_send(
                 "send_file",
                 local_id=local_id,
                 conv=self.current_conv,
@@ -2936,7 +2958,7 @@ class MainWindow(QMainWindow):
                 mime=str(attachment.get("mime") or ""),
             )
             return
-        self.worker.submit("send", local_id=local_id, conv=self.current_conv, text=bubble.item.raw)
+        self._queue_send("send", local_id=local_id, conv=self.current_conv, text=bubble.item.raw)
 
     def _copy_item(self, item: ChatItem) -> None:
         QGuiApplication.clipboard().setText(item.raw or item.body)
@@ -3233,6 +3255,10 @@ class MainWindow(QMainWindow):
             self.unread[conv] = self.unread.get(conv, 0) + 1
             self.worker.submit("mark_read", unread=self.unread)
             self.rebuild_conversations()
+
+    def busy_for_update(self) -> bool:
+        return (self._voice_active or self._call_phase not in {"", "idle"}
+                or bool(self._sending_ids or self._receiving_ids))
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._cancel_voice()

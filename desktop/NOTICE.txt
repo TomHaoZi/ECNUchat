@@ -1,4 +1,4 @@
-ECNUchat desktop 0.9.1
+ECNUchat desktop
 The application is licensed under the MIT License. See LICENSE.
 Source and build instructions
 https://github.com/TomHaoZi/ECNUchat/tree/codex/native-desktop
