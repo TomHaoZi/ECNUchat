@@ -5,6 +5,7 @@ from src.gui.theme import Palette
 
 def timeline_style(p: Palette) -> str:
     ink = "#0F1419" if p.light else p.text
+    link = "#087947" if p.name == "wechat" else p.accent
     muted = "#536471" if p.light else p.text_secondary
     edge = "#E6ECF0" if p.light else p.border
     wash = "#F5F8FA" if p.light else p.bg_input
@@ -38,8 +39,20 @@ def timeline_style(p: Palette) -> str:
     QPushButton:focus {{ border: 1px solid {p.accent}; }}
     QPushButton#tab {{ font-size: 15px; border-radius: 0; font-weight: 500; }}
     QPushButton#tab:checked {{ color: {ink}; font-weight: 700; }}
-    QPushButton#action {{ color: {p.accent}; font-size: 13px; font-weight: 600; }}
-    QPushButton#action:hover {{ background: {p.accent_soft}; }}
+    QPushButton#action, QPushButton#chooseScope, QPushButton#pickSticker {{
+        color: {link}; font-size: 13px; font-weight: 600;
+    }}
+    QPushButton#chooseScope {{ padding-right: 21px; }}
+    QPushButton#pickSticker {{ padding: 0 15px; }}
+    QPushButton#action:hover, QPushButton#action:checked, QPushButton#chooseScope:hover,
+    QPushButton#pickSticker:hover {{ background: {p.accent_soft}; }}
+    QPushButton#action:disabled {{ color: {p.text_tertiary}; }}
+    QFrame#emojiTray {{ background: {wash}; border-radius: 12px; }}
+    QFrame#emojiGrid {{ background: transparent; border: none; }}
+    QLabel#momentBody, QLabel#reply, QTextEdit#postText, QLineEdit {{
+        font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans SC",
+                     "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif;
+    }}
     QPushButton#liked {{ color: #F43F78; }}
     QPushButton#publish {{
         color: {p.accent_text}; background: {p.accent}; border-radius: 17px;

@@ -4,6 +4,8 @@
 
 ## 本地开发
 
+先用 `python scripts/check_architecture.py` 核对[模块依赖和打包边界](architecture.md)。这一步仅需标准库。桌面冻结和成品检查共用 `desktop/bundle_policy.py`。服务器仅打包 `deploy/package_server.py` 列出的依赖。部署时应整体替换程序目录，状态目录单独保留。
+
 在 Windows 上运行以下 PowerShell 命令。macOS 使用 `python3.13 -m venv .venv` 和 `source .venv/bin/activate` 激活环境。Intel Mac 先执行后文的加密库安装步骤。
 
 ```powershell

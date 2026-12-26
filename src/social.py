@@ -8,14 +8,19 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import re
 
-from src.protocol import ProtocolError, validate_username
+from src.shared.wire import ProtocolError, validate_username
 
 MOMENT_VISIBILITIES = ("friends", "three_days", "none")
 POST_VISIBILITIES = ("friends", "private")
 AVATAR_PRESETS = tuple(f"preset:{index}" for index in range(8))
 MAX_AVATAR_CHARS = 1200
+# The small avatar is repeated in lists. A separate opt-in JPEG still leaves
+# room for the rest of profile_set within MAX_WS_MESSAGE (64 KiB).
+MAX_PORTRAIT_CHARS = 48 * 1024
+PORTRAIT_EDGE = 320
 MAX_MOMENT_IMAGE_CHARS = 18000
 MAX_DISPLAY_NAME = 24
 MAX_BIO = 80
@@ -61,6 +66,24 @@ def clean_avatar(value: object) -> str:
     if not raw.startswith(b"\xff\xd8"):
         raise ProtocolError("头像需要 JPEG")
     return text
+
+
+def clean_portrait(value: object) -> str:
+    """A photo is separate from the thumbnail and never part of a list frame."""
+    if not isinstance(value, str) or len(value) > MAX_PORTRAIT_CHARS or not value.startswith("jpeg:"):
+        raise ProtocolError("高清头像的格式或大小不正确")
+    try:
+        raw = base64.b64decode(value[5:], validate=True)
+    except ValueError as exc:
+        raise ProtocolError("高清头像数据无效") from exc
+    if not raw.startswith(b"\xff\xd8\xff") or not raw.endswith(b"\xff\xd9"):
+        raise ProtocolError("高清头像需要 JPEG")
+    return value
+
+
+def portrait_id(value: str) -> str:
+    """Content version for invalidating cached photos, not an access credential."""
+    return hashlib.sha256(value.encode("ascii")).hexdigest()
 
 
 def clean_account_visibility(value: object) -> str:

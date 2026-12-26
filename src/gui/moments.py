@@ -6,11 +6,11 @@ import base64
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QIcon, QImage, QImageReader, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu, QMessageBox,
-    QPushButton, QScrollArea, QSizePolicy, QTextEdit, QVBoxLayout, QWidget, QWidgetAction,
+    QPushButton, QScrollArea, QSizePolicy, QTextEdit, QVBoxLayout, QWidget,
 )
 
 from src.gui import icons
@@ -112,6 +112,78 @@ class FeedTab(QPushButton):
             painter.end()
 
 
+class _PostEdit(QTextEdit):
+    imagePasted = Signal(QImage)
+
+    def canInsertFromMimeData(self, data) -> bool:
+        return data.hasImage() or super().canInsertFromMimeData(data)
+
+    def insertFromMimeData(self, data) -> None:
+        if data.hasImage():
+            image = data.imageData()
+            if isinstance(image, QPixmap):
+                image = image.toImage()
+            if isinstance(image, QImage) and not image.isNull():
+                self.imagePasted.emit(image)
+            return
+        super().insertFromMimeData(data)
+
+
+class _EmojiTray(QFrame):
+    """An inline picker bound to one editor. Comments allocate it on demand."""
+
+    def __init__(self, editor: QTextEdit | QLineEdit, button: QPushButton, pick=None) -> None:
+        super().__init__(objectName="emojiTray")
+        self.editor = editor
+        self.button = button
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self.panel = EmojiPanel(self, cell=30, expand=True)
+        self.panel.setObjectName("emojiGrid")
+        self.panel.chosen.connect(self._insert)
+        layout.addWidget(self.panel)
+        self.panel.show()
+        if pick is not None:
+            choose = _button("选择本地表情图", "pickSticker", pick, 34)
+            layout.addWidget(choose, alignment=Qt.AlignmentFlag.AlignLeft)
+        self.hide()
+
+    def toggle(self) -> None:
+        self.setVisible(self.isHidden())
+        self.button.setChecked(not self.isHidden())
+        if not self.isHidden():
+            QTimer.singleShot(0, self, self._reveal)
+
+    def _reveal(self) -> None:
+        parent = self.parentWidget()
+        while parent and not isinstance(parent, QScrollArea):
+            parent = parent.parentWidget()
+        if parent and self.isVisible():
+            parent.ensureWidgetVisible(self, 0, 12)
+
+    def dismiss(self) -> None:
+        self.hide()
+        self.button.setChecked(False)
+
+    def _insert(self, symbol: str) -> None:
+        if isinstance(self.editor, QLineEdit):
+            self.editor.insert(symbol)
+        else:
+            self.editor.insertPlainText(symbol)
+        self.dismiss()
+        self.editor.setFocus()
+
+
+class _ScopeButton(QPushButton):
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        painter = QPainter(self)
+        icons.paint_icon(painter, "down", QRectF(self.width() - 19, (self.height() - 14) / 2, 14, 14),
+                         self.palette().buttonText().color().name(), self.devicePixelRatioF())
+        painter.end()
+
+
 class Composer(QFrame):
     postRequested = Signal(str, str, str)
 
@@ -130,7 +202,8 @@ class Composer(QFrame):
         content = QVBoxLayout()
         content.setSpacing(7)
         layout.addLayout(content, 1)
-        self.body = QTextEdit()
+        self.body = _PostEdit()
+        self.body.imagePasted.connect(self._add_image)
         self.body.setObjectName("postText")
         self.body.setPlaceholderText("有什么新鲜事？")
         self.body.setAccessibleName("动态内容")
@@ -150,6 +223,9 @@ class Composer(QFrame):
         self.remove.setFixedSize(26, 26)
         _glyph(self.remove, "close", "#FFFFFF", 16)
         content.addWidget(self.preview, alignment=Qt.AlignmentFlag.AlignLeft)
+        self.preview_note = _label("动图将以第一帧静态图片发布。", "note", wrap=True)
+        self.preview_note.hide()
+        content.addWidget(self.preview_note)
         rule = QFrame()
         rule.setObjectName("rule")
         rule.setFixedHeight(1)
@@ -158,7 +234,11 @@ class Composer(QFrame):
         row.setSpacing(1)
         self.photo = _tool("photo", "添加或更换图片", self._pick)
         self.emoji = _tool("emoji", "插入表情", self._emojis)
-        self.scope = _button("", "action", self._choose_scope)
+        self.emoji.setCheckable(True)
+        self.scope = _ScopeButton(objectName="chooseScope")
+        self.scope.setFixedHeight(30)
+        self.scope.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.scope.clicked.connect(self._choose_scope)
         self.scope.setToolTip("选择谁能看到这条动态")
         self.count = _label("", "note")
         self.publish = _button("发布", "publish", self._post, 34)
@@ -171,6 +251,8 @@ class Composer(QFrame):
         row.addSpacing(6)
         row.addWidget(self.publish)
         content.addLayout(row)
+        self.tray = _EmojiTray(self.body, self.emoji, self._pick)
+        content.addWidget(self.tray)
         self.notice = _label(NOTICE, "note", wrap=True)
         content.addWidget(self.notice)
         self.body.textChanged.connect(self._refresh)
@@ -185,7 +267,7 @@ class Composer(QFrame):
     def _set_scope(self, key: str) -> None:
         self._scope = key
         label, symbol = SCOPE[key]
-        self.scope.setText(" " + label + " ▾")
+        self.scope.setText(" " + label)
         _glyph(self.scope, symbol, self._accent, 16)
 
     def _choose_scope(self) -> None:
@@ -199,20 +281,16 @@ class Composer(QFrame):
         menu.deleteLater()
 
     def _emojis(self) -> None:
-        menu = QMenu(self)
-        action = QWidgetAction(menu)
-        panel = EmojiPanel()
-        action.setDefaultWidget(panel)
-        menu.addAction(action)
-        panel.chosen.connect(self.body.insertPlainText)
-        panel.chosen.connect(menu.close)
-        menu.exec(self.emoji.mapToGlobal(self.emoji.rect().bottomLeft()))
-        menu.deleteLater()
-        self.body.setFocus()
+        self.tray.toggle()
 
     def _pick(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "选择图片", "", "图片 (*.jpg *.jpeg *.png *.webp)")
+        path, _ = QFileDialog.getOpenFileName(self, "选择图片", "", "图片 (*.jpg *.jpeg *.png *.webp *.gif *.bmp)")
         if not path:
+            return
+        self._add_image(path)
+
+    def _add_image(self, path: str | QImage) -> None:
+        if self._pending:
             return
         try:
             token = jpeg_token(path, max_edge=320, max_chars=MAX_MOMENT_IMAGE_CHARS)
@@ -220,6 +298,8 @@ class Composer(QFrame):
             QMessageBox.warning(self, "无法添加图片", str(exc))
             return
         self._image = token
+        self.tray.dismiss()
+        self.preview_note.setVisible(isinstance(path, str) and QImageReader(path).supportsAnimation())
         pix = _rounded(_image(token), 248, 168)
         self.preview.setMinimumSize(max(34, pix.width()), max(34, pix.height()))
         self.preview.setPixmap(pix)
@@ -231,6 +311,7 @@ class Composer(QFrame):
         self._image = ""
         self.preview.clear()
         self.preview.hide()
+        self.preview_note.hide()
         self._refresh()
 
     def _refresh(self) -> None:
@@ -243,6 +324,7 @@ class Composer(QFrame):
     def _post(self) -> None:
         if self._pending or not self.publish.isEnabled():
             return
+        self.tray.dismiss()
         self._pending = True
         self.setEnabled(False)
         self.publish.setText("发布中")
@@ -272,6 +354,8 @@ class Post(QFrame):
         layout.setContentsMargins(17, 15, 17, 10)
         layout.setSpacing(12)
         self.avatar = AvatarWidget(42)
+        if board.portraits is not None:
+            self.avatar.bind_portraits(board.portraits, str(item.get("author") or ""))
         layout.addWidget(self.avatar, alignment=TOP)
         column = QVBoxLayout()
         column.setSpacing(6)
@@ -307,15 +391,26 @@ class Post(QFrame):
         self.replies.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         column.addWidget(self.replies)
         self.reply = QWidget()
-        form = QHBoxLayout(self.reply)
+        self.reply_layout = QVBoxLayout(self.reply)
+        self.reply_layout.setContentsMargins(0, 0, 0, 0)
+        form = QHBoxLayout()
+        self.reply_layout.addLayout(form)
         form.setContentsMargins(0, 2, 0, 6)
         self.edit = QLineEdit()
         self.edit.setPlaceholderText("写评论…")
-        self.edit.setMaxLength(MAX_COMMENT)
         self.edit.returnPressed.connect(self._submit)
-        send = _button("发送", "action", self._submit)
+        self.reply_tray: _EmojiTray | None = None
+        self.reply_emoji = _tool("emoji", "在评论中插入表情", self._reply_emojis)
+        self.reply_emoji.setCheckable(True)
+        self.send = _button("发送", "action", self._submit)
+        self.send.setEnabled(False)
+        self.edit.textChanged.connect(self._check_comment)
         form.addWidget(self.edit, 1)
-        form.addWidget(send)
+        form.addWidget(self.reply_emoji)
+        form.addWidget(self.send)
+        self.comment_limit = _label("", "warning", wrap=True)
+        self.comment_limit.hide()
+        self.reply_layout.addWidget(self.comment_limit)
         column.addWidget(self.reply)
         self.reply.hide()
         self.sync(item)
@@ -369,13 +464,30 @@ class Post(QFrame):
 
     def apply_palette(self, p: Palette) -> None:
         _glyph(self.comment, "chat", p.text_secondary)
+        _glyph(self.reply_emoji, "emoji", p.accent, 19)
         _glyph(self.delete, "trash", p.text_secondary, 16)
         if self.item.get("liked"):
             _glyph(self.like, "liked", "#F43F78")
         else:
             _glyph(self.like, "heart", p.text_secondary, 21)
 
+    def _reply_emojis(self) -> None:
+        if self.reply_tray is None:
+            self.reply_tray = _EmojiTray(self.edit, self.reply_emoji)
+            self.reply_layout.addWidget(self.reply_tray)
+        self.reply_tray.toggle()
+
+    def _check_comment(self, text: str) -> None:
+        # QLineEdit counts UTF-16 units. The server counts Unicode code points.
+        length = len(text.strip())
+        self.send.setEnabled(0 < length <= MAX_COMMENT)
+        self.comment_limit.setVisible(length > MAX_COMMENT)
+        if length > MAX_COMMENT:
+            self.comment_limit.setText(f"评论最多 {MAX_COMMENT} 个字，已超出 {length - MAX_COMMENT} 个字")
+
     def _toggle_reply(self) -> None:
+        if self.reply_tray is not None:
+            self.reply_tray.dismiss()
         self.reply.setVisible(self.reply.isHidden())
         if not self.reply.isHidden():
             self.edit.setFocus()
@@ -383,7 +495,9 @@ class Post(QFrame):
 
     def _submit(self) -> None:
         text = self.edit.text().strip()
-        if text and self.board.pending_reply is None:
+        if text and len(text) <= MAX_COMMENT and self.board.pending_reply is None:
+            if self.reply_tray is not None:
+                self.reply_tray.dismiss()
             self.reply.setEnabled(False)
             self.board.pending_reply = self.mid
             self.board.commentClicked.emit(self.mid, text)
@@ -453,11 +567,13 @@ class MomentBoard(QFrame):
     def __init__(self) -> None:
         super().__init__()
         self.setObjectName("timeline")
+        self.portraits = None
         self.colors = PALETTES["telegram_light"]
         self.pending_reply: str | None = None
         self._items: list[dict[str, Any]] = []
         self._identity = None
         self._posts: dict[str, Post] = {}
+        self._gallery_keys: tuple[tuple[str, int], ...] = ()
         self._tab = 0
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -472,6 +588,10 @@ class MomentBoard(QFrame):
         feed.setContentsMargins(1, 0, 1, 0)
         feed.setSpacing(0)
         feed.addWidget(self._header())
+        self.loading = _label("正在同步朋友圈…")
+        self.loading.setAlignment(CENTER)
+        self.loading.hide()
+        feed.addWidget(self.loading, 1)
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -627,7 +747,13 @@ class MomentBoard(QFrame):
             str(profile.get("display_name") or username), avatar=str(profile.get("avatar") or "")
         )
 
+    def set_loading(self, loading: bool) -> None:
+        self.loading.setVisible(loading)
+        self.scroll.setVisible(not loading)
+        self.gallery.setVisible(not loading and bool(self._gallery_keys))
+
     def set_moments(self, moments: list[dict[str, Any]]) -> None:
+        self.set_loading(False)
         if self._items == moments:
             return
         self._items = list(moments)
@@ -651,15 +777,18 @@ class MomentBoard(QFrame):
         self._filter(reset=False)
 
     def _gallery(self) -> None:
+        photos = [self._posts[str(item["id"])] for item in self._items
+                  if not self._posts[str(item["id"])].original.isNull()][:3]
+        keys = tuple((post.mid, post.original.cacheKey()) for post in photos)
+        if self._gallery_keys == keys:
+            return
+        self._gallery_keys = keys
         while self.thumbs.count():
             old = self.thumbs.takeAt(0).widget()
             if old is not None:
                 old.hide()
                 old.deleteLater()
-        for item in self._items:
-            post = self._posts[str(item["id"])]
-            if post.original.isNull():
-                continue
+        for post in photos:
             thumb = _button("", "thumbnail", lambda checked=False, mid=post.mid: self._locate(mid), 82)
             thumb.setFixedWidth(82)
             thumb.setAccessibleName("查看原动态")
@@ -667,8 +796,6 @@ class MomentBoard(QFrame):
             thumb.setIcon(QIcon(_rounded(post.original, 80, 80, 10, cover=True)))
             thumb.setIconSize(QSize(80, 80))
             self.thumbs.addWidget(thumb)
-            if self.thumbs.count() == 3:
-                break
         self.gallery.setVisible(self.thumbs.count() > 0)
         self.thumbs.addStretch()
 

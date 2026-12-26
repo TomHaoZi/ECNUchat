@@ -12,12 +12,10 @@ from dataclasses import dataclass, field
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from src.protocol import ProtocolError, validate_username
+from src.shared.frames import CALL_ID_LEN, CALL_MAGIC, MAX_CALL_CIPHER, pack_call_frame, unpack_call_frame
+from src.shared.wire import ProtocolError
 
-CALL_MAGIC = b"ECC1"
-CALL_ID_LEN = 16
 CALL_KEY_LEN = 32
-MAX_CALL_CIPHER = 2048
 SAMPLE_RATE = 16000
 FRAME_MS = 40
 FRAME_BYTES = SAMPLE_RATE * 2 * FRAME_MS // 1000
@@ -93,90 +91,6 @@ def parse_call_body(raw: object) -> dict[str, object]:
     elif "key" in raw:
         raise ValueError
     return {"op": op, "id": bytes.fromhex(call_id), "ts": ts, "key": key}
-
-
-def pack_call_frame(
-    sender: str,
-    recipient: str,
-    call_id: bytes,
-    direction: int,
-    seq: int,
-    ciphertext: bytes,
-) -> bytes:
-    validate_username(sender)
-    validate_username(recipient)
-    if (
-        not isinstance(call_id, (bytes, bytearray))
-        or len(call_id) != CALL_ID_LEN
-        or direction not in (0, 1)
-        or isinstance(seq, bool)
-        or not isinstance(seq, int)
-        or not 0 <= seq <= 0xFFFFFFFF
-        or not isinstance(ciphertext, (bytes, bytearray))
-        or not 16 <= len(ciphertext) <= MAX_CALL_CIPHER
-    ):
-        raise ProtocolError("通话帧无效")
-    left = sender.encode("ascii")
-    right = recipient.encode("ascii")
-    return b"".join(
-        (
-            CALL_MAGIC,
-            bytes([len(left)]),
-            left,
-            bytes([len(right)]),
-            right,
-            bytes(call_id),
-            bytes([direction]),
-            seq.to_bytes(4, "big"),
-            bytes(ciphertext),
-        )
-    )
-
-
-def unpack_call_frame(
-    raw: bytes | bytearray,
-) -> tuple[str, str, bytes, int, int, bytes] | None:
-    """魔数对不上就返回 None，让附件帧继续走原来的 ECB1。"""
-    if not isinstance(raw, (bytes, bytearray)) or len(raw) < 4 or bytes(raw[:4]) != CALL_MAGIC:
-        return None
-    data = bytes(raw)
-    pos = 4
-
-    def take(n: int) -> bytes | None:
-        nonlocal pos
-        if n < 0 or pos + n > len(data):
-            return None
-        chunk = data[pos : pos + n]
-        pos += n
-        return chunk
-
-    first = take(1)
-    if first is None or not 3 <= first[0] <= 20:
-        return None
-    sender_b = take(first[0])
-    second = take(1)
-    if sender_b is None or second is None or not 3 <= second[0] <= 20:
-        return None
-    recipient_b = take(second[0])
-    call_id = take(CALL_ID_LEN)
-    direction_b = take(1)
-    seq_b = take(4)
-    if recipient_b is None or call_id is None or direction_b is None or seq_b is None:
-        return None
-    ciphertext = data[pos:]
-    if not 16 <= len(ciphertext) <= MAX_CALL_CIPHER:
-        return None
-    try:
-        sender = sender_b.decode("ascii")
-        recipient = recipient_b.decode("ascii")
-        validate_username(sender)
-        validate_username(recipient)
-    except (UnicodeDecodeError, ProtocolError):
-        return None
-    direction = direction_b[0]
-    if direction not in (0, 1):
-        return None
-    return sender, recipient, call_id, direction, int.from_bytes(seq_b, "big"), ciphertext
 
 
 def _nonce(direction: int, seq: int) -> bytes:

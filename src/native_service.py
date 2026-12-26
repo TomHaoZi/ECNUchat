@@ -9,7 +9,6 @@ from datetime import datetime, timedelta, timezone
 import ipaddress
 import os
 from pathlib import Path
-import shutil
 import sqlite3
 import ssl
 import time
@@ -20,11 +19,11 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
-from src.desktop_profile import Endpoint, PROFILE_NAME, check_hostname
-from src.device import issue_extra_code
-from src.protocol import MAX_BLOB_FRAME, ProtocolError
+from src.shared.endpoint import Endpoint, PROFILE_NAME, check_hostname
+from src.backend.devices import issue_extra_code
+from src.shared.wire import MAX_BLOB_FRAME, ProtocolError
 from src.server import ChatServer
-from src.store import ServerStore
+from src.backend.store import ServerStore
 
 
 def initialize(state: Path, host: str, port: int) -> Path:
@@ -71,7 +70,7 @@ def initialize(state: Path, host: str, port: int) -> Path:
 
 class NativeRelay(ChatServer):
     def __init__(self, store):
-        super().__init__(store, require_device=True)
+        super().__init__(store, require_device=True, min_free_bytes=1024**3)
         self.attempts = OrderedDict()
         self.clients = 0
 
@@ -99,16 +98,6 @@ class NativeRelay(ChatServer):
                 raise ProtocolError("请求较多，请稍后重试")
         return await super().dispatch(ws, username, msg)
 
-    async def on_blob_begin(self, ws, username, msg):
-        if shutil.disk_usage(self.store.path.parent).free < 1024**3:
-            raise ProtocolError("服务器剩余空间不足")
-        return await super().on_blob_begin(ws, username, msg)
-
-    async def on_blob_chunk_raw(self, ws, username, *args):
-        if shutil.disk_usage(self.store.path.parent).free < 1024**3:
-            raise ProtocolError("服务器剩余空间不足")
-        return await super().on_blob_chunk_raw(ws, username, *args)
-
 
 @asynccontextmanager
 async def listener(state: Path, host: str, port: int):
@@ -127,7 +116,7 @@ async def listener(state: Path, host: str, port: int):
             print("ECNUchat native relay ready", config.fingerprint[:12], flush=True)
             yield service
     finally:
-        store.conn.close()
+        store.close()
 
 
 async def run(state: Path, host: str, port: int):

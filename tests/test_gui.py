@@ -628,9 +628,9 @@ def test_encrypted_video_requests_cache_playback() -> None:
     action, payload = worker.commands[-1]
     assert action == "materialize_video"
     assert payload["file_id"] == file_id
-    assert window._opening_video is True
+    assert window.viewer.opening_video is True
     window.on_action_result(action, False, "没有这支视频的加密缓存")
-    assert window._opening_video is False
+    assert window.viewer.opening_video is False
     assert "加密缓存" in window.toast.text()
     sending = ChatItem(
         sender="bob",

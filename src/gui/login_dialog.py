@@ -14,10 +14,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from src import PROJECT_NAME
 from src.desktop_profile import Profiles
-from src.gui.engine_worker import ConnectionConfig
+from src.application.config import ConnectionConfig
 from src.gui.icons import icon
 from src.gui.theme import stylesheet
-from src.protocol import ProtocolError, validate_username
+from src.shared.wire import ProtocolError, validate_username
 
 MARK = Path(__file__).resolve().parents[2] / "prospectus" / "logo-mark.png"
 CAMPUS = Path(__file__).with_name("assets") / "ecnu-science-building.png"

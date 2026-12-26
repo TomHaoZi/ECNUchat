@@ -5,26 +5,21 @@ import asyncio
 from pathlib import Path
 import sys
 
+from src.application.diagnostics import check_service
 from src.desktop_profile import Endpoint, PROFILE_NAME, _system_store
 from src.gui.login_dialog import LoginDialog, MARK
 from src.prekeys import MLKEM_SUPPORTED
 
 
-async def check_service(profile: Endpoint) -> None:
-    from src.client import _DirectConnect
-    from src.protocol import b64d, dumps, loads
-
-    async with _DirectConnect(profile.server, ssl=profile.context(), compression=None, proxy=None,
-                              open_timeout=10, close_timeout=3) as channel:
-        await channel.send(dumps({"type": "device_nonce", "username": "desktop_check"}))
-        reply = loads(await asyncio.wait_for(channel.recv(), timeout=6))
-        if reply.get("type") != "device_nonce_ok" or len(b64d(reply.get("nonce")) or b"") != 32:
-            raise RuntimeError("Server did not return a device challenge")
-
-
 def check_install(app, *, with_server=False) -> int:
     from PySide6.QtMultimedia import QAudioFormat, QtAudio, QMediaPlayer
     from PySide6.QtMultimediaWidgets import QVideoWidget
+
+    if sys.platform == "win32" and getattr(sys, "frozen", False):
+        # Initialize the updater's TLS backend offline, before shipping the MSI.
+        from PySide6.QtNetwork import QSslSocket
+        if not QSslSocket.supportsSsl() or QSslSocket.activeBackend() != "schannel":
+            return 15
 
     view = LoginDialog()
     view.resize(980, 620)
@@ -33,7 +28,7 @@ def check_install(app, *, with_server=False) -> int:
         return 11
     if QAudioFormat is None or QtAudio.Error.NoError.value != 0 or not QVideoWidget or not QMediaPlayer:
         return 12
-    if any(name.startswith(("PySide6.QtWeb", "webview", "src.native_service", "src.server"))
+    if any(name.startswith(("PySide6.QtWeb", "webview", "src.native_service", "src.backend", "src.server", "src.social_api"))
            for name in sys.modules):
         return 13
     view.close()

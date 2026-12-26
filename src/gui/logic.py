@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import time
 from dataclasses import dataclass
+from datetime import datetime
 
 
 GROUP_GAP_SEC = 300.0
@@ -60,32 +61,26 @@ def classify_row(sender: str, body: str, kind: str = "") -> str:
     return "message"
 
 
-def day_label(ts: float, now: float | None = None) -> str:
-    moment = time.localtime(ts)
-    current = time.localtime(time.time() if now is None else now)
-    if moment[:3] == current[:3]:
-        return "今天"
-    yesterday = time.localtime((time.time() if now is None else now) - 86400)
-    if moment[:3] == yesterday[:3]:
+def _date_label(ts: float, now: float | None, *, compact: bool) -> str:
+    moment = datetime.fromtimestamp(ts)
+    current = datetime.fromtimestamp(time.time() if now is None else now)
+    # Calendar days also cover transitions between daylight and standard time.
+    days = (current.date() - moment.date()).days
+    if days == 0:
+        return moment.strftime("%H:%M") if compact else "今天"
+    if days == 1:
         return "昨天"
-    if moment.tm_year == current.tm_year:
-        return time.strftime("%m月%d日", moment)
-    return time.strftime("%Y年%m月%d日", moment)
+    if moment.year == current.year:
+        return moment.strftime("%m/%d" if compact else "%m月%d日")
+    return moment.strftime("%Y/%m/%d" if compact else "%Y年%m月%d日")
+
+
+def day_label(ts: float, now: float | None = None) -> str:
+    return _date_label(ts, now, compact=False)
 
 
 def list_clock(ts: float, now: float | None = None) -> str:
-    if not ts:
-        return ""
-    moment = time.localtime(ts)
-    current = time.localtime(time.time() if now is None else now)
-    if moment[:3] == current[:3]:
-        return time.strftime("%H:%M", moment)
-    yesterday = time.localtime((time.time() if now is None else now) - 86400)
-    if moment[:3] == yesterday[:3]:
-        return "昨天"
-    if moment.tm_year == current.tm_year:
-        return time.strftime("%m/%d", moment)
-    return time.strftime("%Y/%m/%d", moment)
+    return _date_label(ts, now, compact=True) if ts else ""
 
 
 def message_clock(ts: float) -> str:
@@ -157,18 +152,10 @@ def finalize_groups(
 
 
 def drop_orphan_dates(items: list[ChatItem]) -> list[ChatItem]:
-    kept: list[ChatItem] = []
-    for index, item in enumerate(items):
-        if item.kind == "date":
-            rest = items[index + 1 :]
-            if not any(other.kind != "date" for other in rest[:1]) and (
-                not rest or rest[0].kind == "date"
-            ):
-                continue
-            if index + 1 >= len(items) or items[index + 1].kind == "date":
-                continue
-        kept.append(item)
-    return kept
+    return [
+        item for index, item in enumerate(items)
+        if item.kind != "date" or (index + 1 < len(items) and items[index + 1].kind != "date")
+    ]
 
 
 def composer_enter_action(

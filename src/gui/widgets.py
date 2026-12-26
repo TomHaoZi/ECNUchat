@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import base64
+from functools import lru_cache
 import hashlib
 import time
 
 from PySide6.QtCore import (
+    QBuffer,
+    QIODevice,
     Property,
     QEasingCurve,
     QEvent,
@@ -25,6 +28,7 @@ from PySide6.QtGui import (
     QFont,
     QFontMetrics,
     QImage,
+    QImageReader,
     QInputMethodEvent,
     QKeyEvent,
     QPainter,
@@ -49,6 +53,7 @@ from PySide6.QtWidgets import (
 from src.gui.icons import paint_icon
 from src.gui.logic import composer_enter_action, composer_target_height
 from src.gui.theme import FONT_FAMILIES, RADIUS_BUTTON, Palette
+from src.social import MAX_PORTRAIT_CHARS, PORTRAIT_EDGE
 
 
 def ui_font(px: int, weight: QFont.Weight = QFont.Weight.Normal) -> QFont:
@@ -101,18 +106,38 @@ def preset_colors(token: str) -> tuple[QColor, QColor] | None:
     return color, color
 
 
-def image_from_avatar(token: str) -> QImage | None:
+def image_from_avatar(token: str, edge: int = 0) -> QImage | None:
     text = str(token or "")
-    if not text.startswith("jpeg:"):
+    if not text.startswith("jpeg:") or len(text) > MAX_PORTRAIT_CHARS:
         return None
+    return _read_avatar(text, min(PORTRAIT_EDGE, max(0, int(edge))))
+
+
+@lru_cache(maxsize=96)
+def _read_avatar(text: str, edge: int) -> QImage | None:
     try:
         raw = base64.b64decode(text[5:], validate=True)
-    except Exception:
+    except ValueError:
         return None
-    image = QImage()
-    if not image.loadFromData(raw, "JPEG") or image.isNull():
+    source = QBuffer()
+    source.setData(raw)
+    source.open(QIODevice.OpenModeFlag.ReadOnly)
+    reader = QImageReader(source, b"jpeg")
+    reader.setAutoDetectImageFormat(False)
+    size = reader.size()
+    if not size.isValid() or size.isEmpty() or max(size.width(), size.height()) > PORTRAIT_EDGE:
         return None
+    image = reader.read()
+    if image.isNull():
+        return None
+    if edge and min(image.width(), image.height()) > edge:
+        image = image.scaled(edge, edge, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                             Qt.TransformationMode.SmoothTransformation)
     return image
+
+
+def clear_avatar_cache() -> None:
+    _read_avatar.cache_clear()
 
 
 def paint_avatar(
@@ -129,7 +154,8 @@ def paint_avatar(
 ) -> None:
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    photo = image_from_avatar(avatar)
+    pixels = round(rect.width() * painter.device().devicePixelRatioF())
+    photo = image_from_avatar(avatar, pixels)
     colors = preset_colors(avatar)
     start, _end = colors or avatar_colors("group:" + name if group else name)
     painter.setPen(Qt.PenStyle.NoPen)
@@ -139,7 +165,11 @@ def paint_avatar(
         clip = QPainterPath()
         clip.addEllipse(rect)
         painter.setClipPath(clip)
-        painter.drawImage(rect, photo)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        # Old versions also allowed non-square pictures. Never stretch a face.
+        side = min(photo.width(), photo.height())
+        source = QRectF((photo.width() - side) / 2, (photo.height() - side) / 2, side, side)
+        painter.drawImage(rect, photo, source)
         painter.setClipping(False)
     else:
         painter.setBrush(start)
@@ -168,8 +198,15 @@ class AvatarWidget(QWidget):
         self.online = False
         self.group = False
         self.avatar = ""
+        self._portraits = None
+        self._account = ""
         self.online_color = "#31D158"
         self.ring = ""
+
+    def bind_portraits(self, book, account: str = "") -> None:
+        self._portraits = book
+        self._account = account
+        book.changed.connect(self.update)
 
     def set_person(
         self,
@@ -187,6 +224,9 @@ class AvatarWidget(QWidget):
 
     def paintEvent(self, _event: QPaintEvent) -> None:
         painter = QPainter(self)
+        token = self.avatar
+        if self._portraits is not None and not self.group:
+            token = self._portraits.resolve(self._account or self.name) or token
         paint_avatar(
             painter,
             QRectF(0.5, 0.5, self.width() - 1, self.height() - 1),
@@ -195,7 +235,7 @@ class AvatarWidget(QWidget):
             group=self.group,
             online_color=self.online_color,
             pixel=max(13, int(self.width() * 0.38)),
-            avatar=self.avatar,
+            avatar=token,
             ring=self.ring,
         )
 
@@ -945,37 +985,40 @@ class EmojiPanel(QFrame):
     EMOJI = (
         "😀 😂 😊 😍 😘 😭 😅 🤔 😴 🥳 "
         "👍 👎 👋 🙏 💪 🤝 👀 ❤️ 🔥 ✨ "
-        "🎉 ✅ ❌ 💯 🔒 🔑 💬 📎 ⭐ 🌟"
+        "🎉 ✅ ❌ 💯 🔒 🔑 💬 📎 ⭐ 🌟 🥰 😎"
     ).split()
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, *, cell: int = 36, expand: bool = False) -> None:
         super().__init__(parent)
-        from PySide6.QtWidgets import QPushButton
+        from PySide6.QtWidgets import QGridLayout, QPushButton
 
         self.setObjectName("popup")
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 10, 10, 10)
+        layout = QGridLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(2)
         columns = 8
-        row = None
         for index, emoji in enumerate(self.EMOJI):
-            if index % columns == 0:
-                row = QHBoxLayout()
-                row.setSpacing(2)
-                layout.addLayout(row)
             button = QPushButton(emoji, self)
-            button.setFixedSize(36, 36)
+            button.setFixedHeight(cell)
+            if expand:
+                button.setMinimumWidth(cell)
+                button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            else:
+                button.setFixedWidth(cell)
+            button.setAccessibleName(emoji)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
-            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
             button.setStyleSheet(
-                "QPushButton { background: transparent; border: none; border-radius: 8px; font-size: 18px; }"
-                "QPushButton:hover { background: rgba(128,128,128,0.16); }"
+                'QPushButton { font-family: "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif;'
+                ' background: transparent; padding: 0; border: none; border-radius: 8px; font-size: 19px; }'
+                'QPushButton:hover, QPushButton:focus { background: rgba(128,128,128,0.16); }'
             )
             button.clicked.connect(lambda _checked=False, text=emoji: self.chosen.emit(text))
-            assert row is not None
-            row.addWidget(button)
+            layout.addWidget(button, index // columns, index % columns)
         rows = (len(self.EMOJI) + columns - 1) // columns
-        self.setFixedSize(columns * 38 + 20, rows * 38 + 20)
+        self.setFixedHeight(rows * (cell + 2) + 16)
+        if not expand:
+            self.setFixedWidth(columns * (cell + 2) + 16)
         self.hide()
 
 
@@ -1231,9 +1274,11 @@ class MessageBubble(QObject):
 class ElideLabel(QLabel):
     """单行省略显示，text() 仍返回完整字符串。"""
 
-    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+    def __init__(self, text: str = "", parent: QWidget | None = None, *,
+                 elide_mode: Qt.TextElideMode = Qt.TextElideMode.ElideRight) -> None:
         super().__init__(parent)
         self._full = text
+        self._elide_mode = elide_mode
         QLabel.setText(self, text)
         self.setMinimumWidth(0)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
@@ -1262,7 +1307,7 @@ class ElideLabel(QLabel):
         if width < 24:
             shown = self._full
         else:
-            shown = QFontMetrics(self.font()).elidedText(self._full, Qt.TextElideMode.ElideRight, max(0, width))
+            shown = QFontMetrics(self.font()).elidedText(self._full, self._elide_mode, max(0, width))
         if QLabel.text(self) != shown:
             QLabel.setText(self, shown)
 

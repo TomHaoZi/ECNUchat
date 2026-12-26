@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
 from pathlib import Path
@@ -26,8 +27,6 @@ MARKER = "明文标记-不应出现在服务器-7f3a".encode() + b"\x00photo"
 
 
 def test_file_upload_group_tamper_offline_and_retry(tmp_path: Path) -> None:
-    import asyncio
-
     asyncio.run(_all(tmp_path))
 
 
@@ -124,6 +123,10 @@ async def _roundtrip_and_blind(server, alice, bob, log_buffer) -> None:
     huge = path.parent / "huge.bin"
     from tests.large_file import large_test_file
     large_test_file(huge, MAX_FILE_BYTES + 1)
+    # 收件箱通知早于 blob_done。等上一份文件完成清理后，再统计超限发送前后的记录数。
+    async with asyncio.timeout(5):
+        while server.store.blob_get(job["meta"]["id"]) is not None:
+            await asyncio.sleep(0.01)
     before = server.store.conn.execute("SELECT COUNT(*) FROM blobs").fetchone()[0]
     with pytest.raises(ProtocolError, match="8GiB"):
         await alice.send_file(str(huge), peer="bob")

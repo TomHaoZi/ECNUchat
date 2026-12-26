@@ -12,9 +12,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from src.desktop_profile import (
     PROFILE_NAME, Endpoint, Profiles, application_dir, installation_key,
 )
-from src.device import device_id
+from src.client_core.device import device_id
 from src.gui.close_dialog import CloseDialog
-from src.gui.engine_worker import ConnectionConfig, EngineWorker
+from src.application.config import ConnectionConfig
+from src.gui.engine_worker import EngineWorker
 from src.gui.login_dialog import LoginDialog, MARK
 from src.gui.main_window import MainWindow
 from src.gui.theme import FONT_FAMILIES, stylesheet

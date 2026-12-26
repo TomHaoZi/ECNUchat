@@ -10,7 +10,12 @@ import sys
 
 from PyInstaller.archive.readers import CArchiveReader
 
-FORBIDDEN = ("webengine", "webview", "webchannel", "chromium", "libcef", "src.native_service", "src.server")
+if __package__:
+    from .bundle_policy import REQUIRED_MODULES, excluded
+else:
+    from bundle_policy import REQUIRED_MODULES, excluded
+
+FORBIDDEN = ("webengine", "webview", "webchannel", "chromium", "libcef")
 SENSITIVE = (".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3", ".pfx", ".p12", ".key",
              ".dpapi", ".js", ".html", ".htm", ".mjs", ".wasm", ".sqlite3-wal")
 
@@ -26,6 +31,10 @@ def audit(bundle: Path, *, connected: bool) -> None:
 
     members = [file for file in bundle.rglob("*") if file.is_file()]
     names = [file.relative_to(bundle).as_posix().lower() for file in members]
+    if sys.platform == "win32":
+        plugins = {Path(name).name for name in names}
+        if "qschannelbackend.dll" not in plugins or "qopensslbackend.dll" in plugins:
+            raise RuntimeError("The Windows updater must use Schannel without the Qt OpenSSL plugin")
     for file, name in zip(members, names):
         if not file.resolve().is_relative_to(bundle):
             raise RuntimeError(f"Resource outside bundle: {name}")
@@ -45,10 +54,10 @@ def audit(bundle: Path, *, connected: bool) -> None:
     modules = reader.open_embedded_archive(pyz).toc
     names += [name.lower() for name in modules]
     blocked = [name for name in names if any(tag in name for tag in FORBIDDEN)]
+    blocked.extend(name for name in modules if excluded(name))
     if blocked:
         raise RuntimeError(f"Not a standalone native client: {blocked[:6]}")
-    for component in ("src.gui.main_window", "src.device", "src.gui.engine_worker", "src.client",
-                      "src.gui.self_check", "src.store", "src.prekeys"):
+    for component in REQUIRED_MODULES:
         if component not in modules:
             raise RuntimeError(f"Missing client component: {component}")
     for asset in ("ecnu-science-building.png", "logo-mark.png", "notice.txt", "lgpl-3.0-only.txt", "multimedia"):

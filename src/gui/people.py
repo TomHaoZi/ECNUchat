@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from PySide6.QtCore import (
-    QAbstractListModel,
     QModelIndex,
     QRectF,
     QSize,
@@ -13,35 +12,25 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QColor, QFont, QPainter, QPalette, QPen
+from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QListView,
     QMenu,
     QPushButton,
-    QStyledItemDelegate,
     QVBoxLayout,
     QWidget,
 )
 
-from src.protocol import MAX_GROUP_MEMBERS
+from src.shared.wire import MAX_GROUP_MEMBERS
+from src.gui.list_views import ItemDelegate, ItemModel, SidebarList
 from src.gui.icons import paint_icon
 from src.gui.theme import PALETTES, Palette, stylesheet
-from src.gui.widgets import elide, install_overlay_scroll, paint_avatar, ui_font
+from src.gui.widgets import elide, paint_avatar, ui_font
 
-
-def _fill_viewport(view: QListView, color: str) -> None:
-    for widget in (view, view.viewport()):
-        palette = widget.palette()
-        qcolor = QColor(color)
-        palette.setColor(QPalette.ColorRole.Base, qcolor)
-        palette.setColor(QPalette.ColorRole.Window, qcolor)
-        widget.setPalette(palette)
-        widget.setAutoFillBackground(True)
 
 HEADER_HEIGHT = 28
 PERSON_HEIGHT = 60
@@ -120,44 +109,12 @@ def build_directory(
     return rows
 
 
-class _DirectoryModel(QAbstractListModel):
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.items: list[DirectoryEntry] = []
-
-    def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
-        if parent.isValid():
-            return 0
-        return len(self.items)
-
-    def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole):
-        if not index.isValid() or not 0 <= index.row() < len(self.items):
-            return None
-        item = self.items[index.row()]
-        if role == Qt.ItemDataRole.DisplayRole:
-            return item.title
-        if role == Qt.ItemDataRole.UserRole:
-            return item
-        return None
-
-    def set_items(self, items: list[DirectoryEntry]) -> None:
-        self.beginResetModel()
-        self.items = list(items)
-        self.endResetModel()
-
-
-class _DirectoryDelegate(QStyledItemDelegate):
+class _DirectoryDelegate(ItemDelegate):
     def __init__(self, view: "_DirectoryList") -> None:
         super().__init__(view)
-        self.view = view
-        self.palette = PALETTES["telegram"]
         self.font_name = ui_font(15, QFont.Weight.DemiBold)
         self.font_meta = ui_font(12)
         self.font_header = ui_font(12, QFont.Weight.DemiBold)
-
-    def apply_palette(self, palette: Palette) -> None:
-        self.palette = palette
-        self.view.viewport().update()
 
     def sizeHint(self, _option, index) -> QSize:
         item = index.data(Qt.ItemDataRole.UserRole)
@@ -204,6 +161,7 @@ class _DirectoryDelegate(QStyledItemDelegate):
             group=item.kind == "group",
             online_color=self.palette.online,
             pixel=16,
+            avatar=self.view.portraits.resolve(item.title) if item.kind == "person" and self.view.portraits else "",
             ring=ring,
         )
         left = 68
@@ -235,7 +193,9 @@ class _DirectoryDelegate(QStyledItemDelegate):
         painter.restore()
 
 
-class _DirectoryList(QListView):
+class _DirectoryList(SidebarList):
+    portraits = None
+
     activated_entry = Signal(object)
     messageRequested = Signal(str)
     secretRequested = Signal(str)
@@ -244,20 +204,14 @@ class _DirectoryList(QListView):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self._model = _DirectoryModel(self)
+        self._model = ItemModel(self)
         self.setModel(self._model)
         self._delegate = _DirectoryDelegate(self)
         self.setItemDelegate(self._delegate)
-        self.setUniformItemSizes(False)
-        self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
-        self.setFrameShape(QListView.Shape.NoFrame)
-        self.setMouseTracking(True)
+        self.configure()
         self.hover_row = -1
         self.multi = False
         self.checked: list[str] = []
-        install_overlay_scroll(self)
         self.clicked.connect(self._click)
 
     def set_entries(self, items: list[DirectoryEntry]) -> None:
@@ -267,30 +221,11 @@ class _DirectoryList(QListView):
     def entries(self) -> list[DirectoryEntry]:
         return list(self._model.items)
 
-    def apply_palette(self, palette: Palette) -> None:
-        self._delegate.apply_palette(palette)
-        _fill_viewport(self, palette.bg_side)
-        bar = self.verticalScrollBar()
-        if hasattr(bar, "set_color"):
-            bar.set_color(palette.scroll)
-
     def scroll_to_letter(self, letter: str) -> None:
         for row, entry in enumerate(self._model.items):
             if entry.kind == "header" and entry.letter == letter:
                 self.scrollTo(self._model.index(row), QAbstractItemView.ScrollHint.PositionAtTop)
                 return
-
-    def mouseMoveEvent(self, event) -> None:
-        row = self.indexAt(event.pos()).row()
-        if row != self.hover_row:
-            self.hover_row = row
-            self.viewport().update()
-        super().mouseMoveEvent(event)
-
-    def leaveEvent(self, event) -> None:
-        self.hover_row = -1
-        self.viewport().update()
-        super().leaveEvent(event)
 
     def _click(self, index: QModelIndex) -> None:
         item = index.data(Qt.ItemDataRole.UserRole)
@@ -673,15 +608,19 @@ class PeoplePicker(QDialog):
         self.accept()
 
 
-def people_from_snapshot(snapshot: dict, username: str) -> list[dict]:
-    names: set[str] = set()
-    names.update(str(name) for name in snapshot.get("online", []))
+def people_from_snapshot(snapshot: dict, username: str, directory: list[str] | None = None) -> list[dict]:
+    online = {str(name) for name in snapshot.get("online", [])}
+    if snapshot.get("friends") is not None:
+        # Never turn a group member into an approved friend.
+        names = {str(item.get("username") or "") for item in snapshot["friends"]}
+        names.difference_update(("", username))
+        return [{"name": name, "online": name in online} for name in sorted(names, key=str.lower)]
+    names = set(online)
     names.update(str(name) for name in snapshot.get("sessions", {}))
     for members in snapshot.get("groups", {}).values():
         names.update(str(name) for name in members)
-    names.update(str(name) for name in snapshot.get("directory", []))
+    names.update(directory if directory is not None else snapshot.get("directory", []))
     names.discard(username)
-    online = {str(name) for name in snapshot.get("online", [])}
     known = {str(name) for name in snapshot.get("sessions", {})}
     return [
         {"name": name, "online": name in online, "known": name in known}

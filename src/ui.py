@@ -9,9 +9,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
-import termios
 import time
-import tty
 from dataclasses import dataclass, field
 
 from rich.cells import cell_len
@@ -22,7 +20,9 @@ from rich.text import Text
 
 from src import PROJECT_NAME
 from src.attachments import display_text, preview_text
-from src.client import ChatEngine, CommandResult, Incoming, handle_line, legacy_command_loop
+from src.client_core.conversations import Incoming
+from src.client_core.engine import ChatEngine
+from src.terminal import CommandResult, handle_line, legacy_command_loop
 from src.double_ratchet import RatchetError
 from src.protocol import ProtocolError, fingerprint_short
 from src.x3dh import X3DHError
@@ -70,43 +70,6 @@ def apply_theme(name: str) -> None:
 
 
 BOX = "#6ab3f3"
-
-HELP_TEXT = """命令
-  /friend add 名字 [验证]  发好友申请。对方同意后才能单聊
-  /friend accept 名字      同意申请
-  /friend reject 名字      拒绝申请
-  /friend remove 名字      删除好友，或取消自己发出的申请
-  /friend block 名字       拉黑。取消拉黑用 /friend remove
-  /friends                 好友、申请、未通过、黑名单
-  /search 关键字           按用户名、昵称或群名搜索
-  /chat 名字              打开单聊
-  /file 路径              加密发送图片、视频或文件，最大 8GiB
-  /moment 正文            发一条朋友圈。/moment 查看
-  /profile 昵称           改昵称。/bio 正文 改简介
-  /privacy approval on|off 是否需要同意才加好友
-  /privacy moments friends|three_days|none
-  /privacy online on|off  是否对好友显示在线
-  /privacy search on|off  是否允许被搜索
-  /fingerprint 名字       16 组身份指纹，线下核对
-  /pq status 名字         混合握手与 PQ 棘轮状态
-  /group create 群名 成员…  建群并邀请。对方同意后才进群
-  /group add 群名 新成员   邀请好友，等待对方同意
-  /group accept 群名       同意入群邀请
-  /group reject 群名       拒绝入群邀请
-  /group approve 群名 名字 同意别人的入群申请
-  /group deny 群名 名字    拒绝别人的入群申请
-  /group 群名             打开已加入的群
-  /users                  在线列表
-  /history                当前会话记录
-  /theme telegram|wechat  切换蓝色/微信绿色风格
-  /help                   本页
-  /quit                   退出
-
-按键
-  Enter 发送    Esc 关闭浮层
-  Tab / ↑↓      切换会话（输入框为空时 ↑↓ 也切换）
-  Ctrl-U        清空输入
-"""
 
 SECURITY = ("验签失败", "重放拒绝", "GCM 失败", "跳过超限", "对方预密钥签名无效")
 
@@ -888,6 +851,9 @@ def _reset_dark_chrome() -> None:
 
 
 async def telegram_loop(engine: ChatEngine) -> None:
+    import termios
+    import tty
+
     ui = UIState(toast="已连接", unread=engine.store.load_unread())
     await _refresh_directory(engine)
     fd = sys.stdin.fileno()
@@ -990,8 +956,7 @@ async def telegram_loop(engine: ChatEngine) -> None:
 
 
 async def run_interface(engine: ChatEngine) -> None:
-    if not sys.stdin.isatty() or not sys.stdout.isatty():
+    if os.name != "posix" or not sys.stdin.isatty() or not sys.stdout.isatty():
         await legacy_command_loop(engine)
         return
     await telegram_loop(engine)
-

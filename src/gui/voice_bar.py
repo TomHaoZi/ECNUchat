@@ -8,6 +8,7 @@ from PySide6.QtCore import QObject, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter
 from PySide6.QtWidgets import QWidget
 
+from src.gui.audio_devices import Microphone
 from src.gui.theme import Palette
 from src.gui.widgets import ui_font
 from src.voice import MAX_VOICE_MS, SAMPLE_RATE, format_duration, level_from_pcm
@@ -21,84 +22,35 @@ class VoiceCapture(QObject):
     def __init__(self) -> None:
         super().__init__()
         self._pcm = bytearray()
-        self._source = None
-        self._io = None
+        self._mic = Microphone(self, self._record)
         self.levels: list[int] = []
         self.hit_limit = False
 
     def start(self) -> str | None:
-        self.stop()
-        try:
-            from PySide6.QtMultimedia import QAudioFormat, QAudioSource, QMediaDevices, QtAudio
-        except Exception:
-            return "这台电脑还不能录音"
-        if not QMediaDevices.audioInputs():
-            return "没有找到麦克风"
-        device = QMediaDevices.defaultAudioInput()
-        fmt = QAudioFormat()
-        fmt.setSampleRate(SAMPLE_RATE)
-        fmt.setChannelCount(1)
-        fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
-        if not device.isFormatSupported(fmt):
-            return "麦克风不支持录音所需的格式"
-        self._pcm = bytearray()
-        self.levels = []
+        self._pcm.clear()
+        self.levels.clear()
         self.hit_limit = False
-        source = QAudioSource(device, fmt)
-        io = source.start()
-        if io is None or source.error() != QtAudio.Error.NoError:
-            source.stop()
-            return "麦克风打不开"
-        self._source = source
-        self._io = io
-        io.readyRead.connect(self.pull)
-        return None
+        return self._mic.start(SAMPLE_RATE)
 
     def pull(self) -> None:
-        io = self._io
-        if io is None or self.hit_limit:
+        self._mic.pull()
+
+    def _record(self, data: bytes) -> None:
+        if self.hit_limit:
             return
-        chunk = io.readAll()
-        raw = bytes(chunk.data()) if hasattr(chunk, "data") else bytes(chunk)
-        if not raw:
-            return
-        room = _MAX_PCM_BYTES - len(self._pcm)
-        if room <= 0:
-            self.hit_limit = True
-            return
-        if len(raw) > room:
-            raw = raw[: room - (room % 2)]
-            self.hit_limit = True
-        if len(raw) % 2:
-            raw = raw[:-1]
-        if not raw:
-            return
-        self._pcm.extend(raw)
-        self.levels.append(level_from_pcm(raw))
-        if len(self.levels) > 28:
-            self.levels = self.levels[-28:]
-        if len(self._pcm) >= _MAX_PCM_BYTES:
-            self.hit_limit = True
+        samples = data[:_MAX_PCM_BYTES - len(self._pcm)]
+        self._pcm.extend(samples)
+        self.levels.append(level_from_pcm(samples))
+        del self.levels[:-28]
+        self.hit_limit = len(self._pcm) >= _MAX_PCM_BYTES
 
     def elapsed_ms(self) -> int:
         return len(self._pcm) // 2 * 1000 // SAMPLE_RATE
 
     def stop(self) -> bytes:
-        io = self._io
-        self._io = None
-        if io is not None:
-            try:
-                self.pull()
-            except Exception:
-                pass
-        source = self._source
-        self._source = None
-        if source is not None:
-            source.stop()
+        self._mic.stop(drain=True)
         pcm = bytes(self._pcm)
-        self._pcm = bytearray()
-        if len(pcm) % 2:
-            pcm = pcm[:-1]
+        self._pcm.clear()
         return pcm
 
 

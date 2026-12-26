@@ -11,6 +11,9 @@ from PySide6.QtCore import QLibraryInfo
 root = Path(SPECPATH).parent.resolve()
 release = (root / "desktop/VERSION").read_text(encoding="ascii").strip()
 sys.path.insert(0, str(root))
+sys.path.insert(0, str(root / "desktop"))
+from bundle_policy import EXCLUDED_MODULES
+
 icon_path = str(root / "prospectus" / "logo-mark.png")
 darwin = sys.platform == "darwin"
 if not darwin and sys.platform != "win32":
@@ -62,7 +65,7 @@ else:
     hidden += collect_submodules("win32ctypes.core.ctypes")
 
 excluded = [
-    "src.ui", "src.server", "src.native_service", "v2", "PyQt5", "PyQt6", "tkinter",
+    *EXCLUDED_MODULES, "PyQt5", "PyQt6", "tkinter",
     "pytest", "IPython", "PIL", "PySide6.QtWebEngineCore", "PySide6.QtWebEngine",
     "PySide6.QtWebEngineWidgets", "PySide6.QtWebEngineQuick", "PySide6.QtWebView",
     "PySide6.QtWebChannel", "PySide6.QtWebSockets", "PySide6.QtQuick",
@@ -72,6 +75,12 @@ a = Analysis([str(root / "src/gui/__main__.py")], pathex=[str(root)],
              binaries=binaries, datas=datas, hiddenimports=hidden, hookspath=[],
              hooksconfig={}, runtime_hooks=[], excludes=excluded,
              noarchive=False, optimize=0)
+if sys.platform == "win32":
+    # Qt probes available TLS plugins even before choosing the backend. Its
+    # OpenSSL plugin can load unrelated DLLs from PATH during the update check.
+    # Ship Schannel for Qt HTTPS. Keep CPython's own ssl DLLs for chat.
+    a.binaries = [entry for entry in a.binaries
+                  if Path(entry[0]).name.casefold() != "qopensslbackend.dll"]
 pyz = PYZ(a.pure)
 win_version = None
 if not darwin:
@@ -98,7 +107,7 @@ if darwin:
                  info_plist={
                      "CFBundleDisplayName": "ECNUchat",
                      "CFBundleShortVersionString": release,
-                     "CFBundleVersion": "95",
+                     "CFBundleVersion": "98",
                      "NSHighResolutionCapable": True,
                      "NSMicrophoneUsageDescription": "ECNUchat 使用麦克风录制语音消息和进行语音通话。",
                      "LSMinimumSystemVersion": "14.0",

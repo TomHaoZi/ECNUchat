@@ -11,11 +11,13 @@ import time
 import uuid
 from typing import Any
 
-from src.protocol import dumps, error_msg, validate_username
+from src.backend.accounts import AccountService
+from src.shared.wire import ProtocolError, dumps, validate_username
 from src.social import (
     THREE_DAYS,
     clean_account_visibility,
     clean_avatar,
+    clean_portrait,
     clean_bio,
     clean_comment,
     clean_display_name,
@@ -25,53 +27,8 @@ from src.social import (
     clean_post_visibility,
 )
 
-SOCIAL_TYPES = {
-    "profile_get",
-    "profile_set",
-    "privacy_get",
-    "privacy_set",
-    "friend_request",
-    "friend_respond",
-    "friend_remove",
-    "friend_block",
-    "friend_list",
-    "user_search",
-    "moment_post",
-    "moment_delete",
-    "moment_like",
-    "moment_comment",
-    "moment_feed",
-    "moment_get",
-}
 
-
-async def handle_social(server: Any, ws: Any, username: str, msg: dict[str, Any]) -> bool:
-    typ = msg.get("type")
-    if typ not in SOCIAL_TYPES:
-        return False
-    handler = {
-        "profile_get": on_profile_get,
-        "profile_set": on_profile_set,
-        "privacy_get": on_privacy_get,
-        "privacy_set": on_privacy_set,
-        "friend_request": on_friend_request,
-        "friend_respond": on_friend_respond,
-        "friend_remove": on_friend_remove,
-        "friend_block": on_friend_block,
-        "friend_list": on_friend_list,
-        "user_search": on_user_search,
-        "moment_post": on_moment_post,
-        "moment_delete": on_moment_delete,
-        "moment_like": on_moment_like,
-        "moment_comment": on_moment_comment,
-        "moment_feed": on_moment_feed,
-        "moment_get": on_moment_get,
-    }[typ]
-    await handler(server, ws, username, msg)
-    return True
-
-
-def _card(server: Any, username: str) -> dict[str, Any]:
+def _card(server: AccountService, username: str, *, friend: bool = False) -> dict[str, Any]:
     profile = server.store.get_profile(username)
     privacy = server.store.get_privacy(username)
     online = username in server.online and privacy["show_online"]
@@ -80,18 +37,19 @@ def _card(server: Any, username: str) -> dict[str, Any]:
         "display_name": profile["display_name"],
         "bio": profile["bio"],
         "avatar": profile["avatar"],
+        **({"avatar_ref": profile["avatar_ref"]} if friend and profile.get("avatar_ref") else {}),
         "online": online,
     }
 
 
-def friend_state(server: Any, username: str) -> dict[str, Any]:
+def friend_state(server: AccountService, username: str) -> dict[str, Any]:
     friends: list[dict[str, Any]] = []
     incoming: list[dict[str, Any]] = []
     outgoing: list[dict[str, Any]] = []
     blocked: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
     for rel in server.store.relations_of(username):
-        item = _card(server, rel["username"])
+        item = _card(server, rel["username"], friend=rel["status"] == "accepted")
         item["greeting"] = rel["greeting"]
         status = rel["status"]
         if status == "accepted":
@@ -116,7 +74,7 @@ def friend_state(server: Any, username: str) -> dict[str, Any]:
     }
 
 
-async def push_social(server: Any, username: str) -> None:
+async def push_social(server: AccountService, username: str) -> None:
     sock = server.online.get(username)
     if sock is None:
         return
@@ -128,7 +86,7 @@ async def push_social(server: Any, username: str) -> None:
         pass
 
 
-def _can_see_moment(server: Any, viewer: str, moment: dict[str, Any], now: float | None = None) -> bool:
+def _can_see_moment(server: AccountService, viewer: str, moment: dict[str, Any], now: float | None = None) -> bool:
     if moment["deleted"]:
         return False
     author = moment["author"]
@@ -149,12 +107,23 @@ def _can_see_moment(server: Any, viewer: str, moment: dict[str, Any], now: float
     return True
 
 
-def _public_moment(server: Any, viewer: str, moment: dict[str, Any], *, include_image: bool) -> dict[str, Any]:
-    profile = server.store.get_profile(moment["author"])
+def _public_moment(
+    server: AccountService, viewer: str, moment: dict[str, Any], *, include_image: bool,
+    profiles: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    # Scope profile reuse to one response. Never cache access decisions.
+    cache = {} if profiles is None else profiles
+
+    def profile_for(name: str) -> dict[str, Any]:
+        if name not in cache:
+            cache[name] = server.store.get_profile(name)
+        return cache[name]
+
+    profile = profile_for(moment["author"])
     likes = server.store.moment_likes(moment["id"])
     comments = []
     for comment in server.store.moment_comments(moment["id"]):
-        author_profile = server.store.get_profile(comment["author"])
+        author_profile = profile_for(comment["author"])
         comments.append(
             {
                 "id": comment["id"],
@@ -171,7 +140,7 @@ def _public_moment(server: Any, viewer: str, moment: dict[str, Any], *, include_
         "display_name": profile["display_name"],
         "avatar": profile["avatar"],
         "body": moment["body"],
-        "has_image": bool(moment["image"]),
+        "has_image": bool(moment.get("has_image", moment.get("image"))),
         "image": image,
         "visibility": moment["visibility"],
         "created": moment["created"],
@@ -182,16 +151,20 @@ def _public_moment(server: Any, viewer: str, moment: dict[str, Any], *, include_
     }
 
 
-def _require_visible(server: Any, viewer: str, moment_id: str) -> dict[str, Any]:
-    moment = server.store.get_moment_row(moment_id)
+def _require_visible(
+    server: AccountService, viewer: str, moment_id: str, *, include_image: bool = False
+) -> dict[str, Any]:
+    moment = server.store.get_moment_row(moment_id, include_image=include_image)
     if moment is None or not _can_see_moment(server, viewer, moment):
-        raise PermissionError("看不到这条朋友圈")
+        raise ProtocolError("看不到这条朋友圈")
     return moment
 
 
-async def _notify_moment(server: Any, author: str) -> None:
+async def _notify_moment(server: AccountService, author: str, *, actor: str) -> None:
     targets = set(server.store.friend_names(author))
     targets.add(author)
+    # The initiating client already refreshes on moment_ok.
+    targets.discard(actor)
     for username in targets:
         sock = server.online.get(username)
         if sock is None:
@@ -202,45 +175,51 @@ async def _notify_moment(server: Any, author: str) -> None:
             pass
 
 
-async def on_profile_get(server: Any, ws: Any, username: str, msg: dict[str, Any]) -> None:
+async def on_profile_get(server: AccountService, ws: Any, username: str, msg: dict[str, Any]) -> None:
     target = msg.get("username") or username
     validate_username(target)
     if not server.store.user_exists(target):
-        await ws.send(dumps(error_msg("用户不存在")))
+        raise ProtocolError("用户不存在")
+    permitted = target == username or server.store.are_friends(username, target)
+    if "avatar_ref" in msg:
+        version = msg["avatar_ref"]
+        # Re-check the current relationship for every fetch, including cached references.
+        if not permitted or not isinstance(version, str) or len(version) != 64:
+            raise ProtocolError("无法读取高清头像")
+        photo = server.store.get_portrait(target, version)
+        await ws.send(dumps({"type": "profile", "avatar_hd": photo, "avatar_ref": version}))
         return
-    if target != username and not server.store.are_friends(username, target):
+    if not permitted:
         privacy = server.store.get_privacy(target)
         if not privacy["searchable"]:
-            await ws.send(dumps(error_msg("对方不允许被搜索")))
-            return
-    await ws.send(dumps({"type": "profile", "profile": server.store.get_profile(target)}))
+            raise ProtocolError("对方不允许被搜索")
+    profile = server.store.get_profile(target)
+    if not permitted:
+        profile.pop("avatar_ref", None)
+    await ws.send(dumps({"type": "profile", "profile": profile, "avatar_hd_supported": True}))
 
 
-async def on_profile_set(server: Any, ws: Any, username: str, msg: dict[str, Any]) -> None:
-    try:
-        display_name = clean_display_name(msg.get("display_name"), username)
-        bio = clean_bio(msg.get("bio"))
-        avatar = clean_avatar(msg.get("avatar"))
-    except Exception as exc:
-        await ws.send(dumps(error_msg(str(exc))))
-        return
-    profile = server.store.set_profile(username, display_name, bio, avatar)
-    await ws.send(dumps({"type": "profile", "profile": profile}))
+async def on_profile_set(server: AccountService, ws: Any, username: str, msg: dict[str, Any]) -> None:
+    display_name = clean_display_name(msg.get("display_name"), username)
+    bio = clean_bio(msg.get("bio"))
+    avatar = clean_avatar(msg.get("avatar"))
+    portrait = clean_portrait(msg["avatar_hd"]) if "avatar_hd" in msg else None
+    if portrait and not avatar.startswith("jpeg:"):
+        raise ProtocolError("高清头像需要配套的缩略图")
+    profile = server.store.set_profile(username, display_name, bio, avatar, portrait=portrait)
+    await ws.send(dumps({"type": "profile", "profile": profile, "avatar_hd_supported": True}))
     await push_social(server, username)
     for friend in server.store.friend_names(username):
         await push_social(server, friend)
 
 
-async def on_privacy_get(server: Any, ws: Any, username: str, _msg: dict[str, Any]) -> None:
+async def on_privacy_get(server: AccountService, ws: Any, username: str, _msg: dict[str, Any]) -> None:
     await ws.send(dumps({"type": "privacy", "privacy": server.store.get_privacy(username)}))
 
 
-async def on_privacy_set(server: Any, ws: Any, username: str, msg: dict[str, Any]) -> None:
-    try:
-        visibility = clean_account_visibility(msg.get("moments_visibility"))
-    except Exception as exc:
-        await ws.send(dumps(error_msg(str(exc))))
-        return
+async def on_privacy_set(server: AccountService, ws: Any, username: str, msg: dict[str, Any]) -> None:
+    visibility = clean_account_visibility(msg.get("moments_visibility"))
+    previous = server.store.get_privacy(username)["moments_visibility"]
     privacy = server.store.set_privacy(
         username,
         require_approval=bool(msg.get("require_approval", True)),
@@ -249,18 +228,19 @@ async def on_privacy_set(server: Any, ws: Any, username: str, msg: dict[str, Any
         searchable=bool(msg.get("searchable", True)),
     )
     await ws.send(dumps({"type": "privacy", "privacy": privacy}))
-    await server._broadcast_presence()
+    if visibility != previous:
+        await _notify_moment(server, username, actor=username)
+    await server.broadcast_presence()
 
 
-async def on_friend_list(server: Any, ws: Any, username: str, _msg: dict[str, Any]) -> None:
+async def on_friend_list(server: AccountService, ws: Any, username: str, _msg: dict[str, Any]) -> None:
     await ws.send(dumps(friend_state(server, username)))
 
 
-async def on_user_search(server: Any, ws: Any, username: str, msg: dict[str, Any]) -> None:
+async def on_user_search(server: AccountService, ws: Any, username: str, msg: dict[str, Any]) -> None:
     query = str(msg.get("query") or "").strip()
     if len(query) > 20:
-        await ws.send(dumps(error_msg("搜索太长")))
-        return
+        raise ProtocolError("搜索太长")
     users = []
     for name in server.store.directory_for(username, query)[:30]:
         card = _card(server, name)
@@ -279,33 +259,23 @@ async def on_user_search(server: Any, ws: Any, username: str, msg: dict[str, Any
     await ws.send(dumps({"type": "user_search", "users": users}))
 
 
-async def on_friend_request(server: Any, ws: Any, username: str, msg: dict[str, Any]) -> None:
+async def on_friend_request(server: AccountService, ws: Any, username: str, msg: dict[str, Any]) -> None:
     target = str(msg.get("to") or "")
-    try:
-        validate_username(target)
-        greeting = clean_greeting(msg.get("greeting"))
-    except Exception as exc:
-        await ws.send(dumps(error_msg(str(exc))))
-        return
+    validate_username(target)
+    greeting = clean_greeting(msg.get("greeting"))
     if target == username:
-        await ws.send(dumps(error_msg("不能添加自己")))
-        return
+        raise ProtocolError("不能添加自己")
     if not server.store.user_exists(target):
-        await ws.send(dumps(error_msg("用户不存在")))
-        return
+        raise ProtocolError("用户不存在")
     rel = server.store.relation(username, target)
     if rel and rel["status"] == "blocked":
         if rel["requested_by"] == username:
-            await ws.send(dumps(error_msg("你已拉黑对方，先取消拉黑")))
-        else:
-            await ws.send(dumps(error_msg("无法向对方发送好友申请")))
-        return
+            raise ProtocolError("你已拉黑对方，先取消拉黑")
+        raise ProtocolError("无法向对方发送好友申请")
     if rel and rel["status"] == "accepted":
-        await ws.send(dumps(error_msg("你们已经是好友")))
-        return
+        raise ProtocolError("你们已经是好友")
     if rel and rel["status"] == "pending" and rel["requested_by"] == username:
-        await ws.send(dumps(error_msg("好友申请已发送，等待对方同意")))
-        return
+        raise ProtocolError("好友申请已发送，等待对方同意")
     if rel and rel["status"] == "pending" and rel["requested_by"] == target:
         server.store.save_relation(
             username, target, status="accepted", requested_by=target, greeting=rel["greeting"]
@@ -324,17 +294,12 @@ async def on_friend_request(server: Any, ws: Any, username: str, msg: dict[str, 
     await push_social(server, target)
 
 
-async def on_friend_respond(server: Any, ws: Any, username: str, msg: dict[str, Any]) -> None:
+async def on_friend_respond(server: AccountService, ws: Any, username: str, msg: dict[str, Any]) -> None:
     target = str(msg.get("username") or "")
-    try:
-        validate_username(target)
-    except Exception as exc:
-        await ws.send(dumps(error_msg(str(exc))))
-        return
+    validate_username(target)
     rel = server.store.relation(username, target)
     if rel is None or rel["status"] != "pending" or rel["requested_by"] != target:
-        await ws.send(dumps(error_msg("没有待处理的好友申请")))
-        return
+        raise ProtocolError("没有待处理的好友申请")
     if bool(msg.get("accept")):
         server.store.save_relation(
             username,
@@ -355,30 +320,21 @@ async def on_friend_respond(server: Any, ws: Any, username: str, msg: dict[str, 
     await push_social(server, target)
 
 
-async def on_friend_remove(server: Any, ws: Any, username: str, msg: dict[str, Any]) -> None:
+async def on_friend_remove(server: AccountService, ws: Any, username: str, msg: dict[str, Any]) -> None:
     target = str(msg.get("username") or "")
-    try:
-        validate_username(target)
-    except Exception as exc:
-        await ws.send(dumps(error_msg(str(exc))))
-        return
+    validate_username(target)
     rel = server.store.relation(username, target)
     if rel and rel["status"] == "blocked" and rel["requested_by"] != username:
-        await ws.send(dumps(error_msg("无法解除对方的拉黑")))
-        return
+        raise ProtocolError("无法解除对方的拉黑")
     if rel:
         server.store.delete_relation(username, target)
     await ws.send(dumps(friend_state(server, username)))
     await push_social(server, target)
 
 
-async def on_friend_block(server: Any, ws: Any, username: str, msg: dict[str, Any]) -> None:
+async def on_friend_block(server: AccountService, ws: Any, username: str, msg: dict[str, Any]) -> None:
     target = str(msg.get("username") or "")
-    try:
-        validate_username(target)
-    except Exception as exc:
-        await ws.send(dumps(error_msg(str(exc))))
-        return
+    validate_username(target)
     server.store.save_relation(
         username, target, status="blocked", requested_by=username, greeting=""
     )
@@ -386,20 +342,15 @@ async def on_friend_block(server: Any, ws: Any, username: str, msg: dict[str, An
     await push_social(server, target)
 
 
-async def on_moment_post(server: Any, ws: Any, username: str, msg: dict[str, Any]) -> None:
-    try:
-        body = clean_moment_body(msg.get("body"))
-        image = clean_moment_image(msg.get("image"))
-        visibility = clean_post_visibility(msg.get("visibility"))
-    except Exception as exc:
-        await ws.send(dumps(error_msg(str(exc))))
-        return
+async def on_moment_post(server: AccountService, ws: Any, username: str, msg: dict[str, Any]) -> None:
+    body = clean_moment_body(msg.get("body"))
+    image = clean_moment_image(msg.get("image"))
+    visibility = clean_post_visibility(msg.get("visibility"))
     if not body and not image:
-        await ws.send(dumps(error_msg("朋友圈至少要有文字或图片")))
-        return
+        raise ProtocolError("朋友圈至少要有文字或图片")
     moment_id = uuid.uuid4().hex
     server.store.insert_moment(moment_id, username, body, image, visibility)
-    moment = server.store.get_moment_row(moment_id)
+    moment = server.store.get_moment_row(moment_id, include_image=False)
     assert moment is not None
     await ws.send(
         dumps(
@@ -409,84 +360,100 @@ async def on_moment_post(server: Any, ws: Any, username: str, msg: dict[str, Any
             }
         )
     )
-    await _notify_moment(server, username)
+    if visibility == "friends":
+        await _notify_moment(server, username, actor=username)
 
 
-async def on_moment_delete(server: Any, ws: Any, username: str, msg: dict[str, Any]) -> None:
+async def on_moment_delete(server: AccountService, ws: Any, username: str, msg: dict[str, Any]) -> None:
     moment_id = str(msg.get("id") or "")
-    moment = server.store.get_moment_row(moment_id)
+    moment = server.store.get_moment_row(moment_id, include_image=False)
     if moment is None or moment["author"] != username:
-        await ws.send(dumps(error_msg("只能删除自己的朋友圈")))
-        return
+        raise ProtocolError("只能删除自己的朋友圈")
     server.store.mark_moment_deleted(moment_id)
     await ws.send(dumps({"type": "moment_ok", "id": moment_id, "deleted": True}))
-    await _notify_moment(server, username)
+    if moment["visibility"] == "friends":
+        await _notify_moment(server, username, actor=username)
 
 
-async def on_moment_like(server: Any, ws: Any, username: str, msg: dict[str, Any]) -> None:
+async def on_moment_like(server: AccountService, ws: Any, username: str, msg: dict[str, Any]) -> None:
     moment_id = str(msg.get("id") or "")
-    try:
-        moment = _require_visible(server, username, moment_id)
-    except PermissionError as exc:
-        await ws.send(dumps(error_msg(str(exc))))
-        return
+    moment = _require_visible(server, username, moment_id)
     server.store.toggle_like(moment_id, username)
-    fresh = server.store.get_moment_row(moment_id)
-    assert fresh is not None
     await ws.send(
         dumps(
             {
                 "type": "moment_ok",
-                "moment": _public_moment(server, username, fresh, include_image=False),
+                "moment": _public_moment(server, username, moment, include_image=False),
             }
         )
     )
-    await _notify_moment(server, moment["author"])
+    if moment["visibility"] == "friends":
+        await _notify_moment(server, moment["author"], actor=username)
 
 
-async def on_moment_comment(server: Any, ws: Any, username: str, msg: dict[str, Any]) -> None:
+async def on_moment_comment(server: AccountService, ws: Any, username: str, msg: dict[str, Any]) -> None:
     moment_id = str(msg.get("id") or "")
-    try:
-        moment = _require_visible(server, username, moment_id)
-        body = clean_comment(msg.get("body"))
-    except Exception as exc:
-        await ws.send(dumps(error_msg(str(exc))))
-        return
+    moment = _require_visible(server, username, moment_id)
+    body = clean_comment(msg.get("body"))
     server.store.add_comment(uuid.uuid4().hex, moment_id, username, body)
-    fresh = server.store.get_moment_row(moment_id)
-    assert fresh is not None
     await ws.send(
         dumps(
             {
                 "type": "moment_ok",
-                "moment": _public_moment(server, username, fresh, include_image=False),
+                "moment": _public_moment(server, username, moment, include_image=False),
             }
         )
     )
-    await _notify_moment(server, moment["author"])
+    if moment["visibility"] == "friends":
+        await _notify_moment(server, moment["author"], actor=username)
 
 
-async def on_moment_feed(server: Any, ws: Any, username: str, _msg: dict[str, Any]) -> None:
+async def on_moment_feed(server: AccountService, ws: Any, username: str, _msg: dict[str, Any]) -> None:
     moments = []
-    for moment in server.store.recent_moments(40):
+    profiles: dict[str, dict[str, Any]] = {}
+    for moment in server.store.recent_moments(40, include_images=False):
         if not _can_see_moment(server, username, moment):
             continue
-        moments.append(_public_moment(server, username, moment, include_image=False))
-    await ws.send(dumps({"type": "moment_feed", "moments": moments[:20]}))
+        moments.append(_public_moment(server, username, moment, include_image=False, profiles=profiles))
+        if len(moments) == 20:
+            break
+    await ws.send(dumps({"type": "moment_feed", "moments": moments}))
 
 
-async def on_moment_get(server: Any, ws: Any, username: str, msg: dict[str, Any]) -> None:
+async def on_moment_get(server: AccountService, ws: Any, username: str, msg: dict[str, Any]) -> None:
     moment_id = str(msg.get("id") or "")
-    try:
-        moment = _require_visible(server, username, moment_id)
-    except PermissionError as exc:
-        await ws.send(dumps(error_msg(str(exc))))
-        return
-    await ws.send(
-        dumps(
-            {
-                "type": "moment_item",
-                "moment": _public_moment(server, username, moment, include_image=True),
-            }
-        )
-    )
+    moment = _require_visible(server, username, moment_id, include_image=True)
+    if msg.get("image_only") is True:
+        detail = {key: moment[key] for key in ("id", "author", "created", "image")}
+    else:
+        detail = _public_moment(server, username, moment, include_image=True)
+    await ws.send(dumps({"type": "moment_item", "moment": detail}))
+
+
+SOCIAL_HANDLERS = {
+    "profile_get": on_profile_get,
+    "profile_set": on_profile_set,
+    "privacy_get": on_privacy_get,
+    "privacy_set": on_privacy_set,
+    "friend_request": on_friend_request,
+    "friend_respond": on_friend_respond,
+    "friend_remove": on_friend_remove,
+    "friend_block": on_friend_block,
+    "friend_list": on_friend_list,
+    "user_search": on_user_search,
+    "moment_post": on_moment_post,
+    "moment_delete": on_moment_delete,
+    "moment_like": on_moment_like,
+    "moment_comment": on_moment_comment,
+    "moment_feed": on_moment_feed,
+    "moment_get": on_moment_get,
+}
+SOCIAL_TYPES = SOCIAL_HANDLERS.keys()
+
+
+async def handle_social(server: AccountService, ws: Any, username: str, msg: dict[str, Any]) -> bool:
+    handler = SOCIAL_HANDLERS.get(msg.get("type"))
+    if handler is None:
+        return False
+    await handler(server, ws, username, msg)
+    return True

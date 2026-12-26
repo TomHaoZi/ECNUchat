@@ -252,7 +252,7 @@ def stylesheet(theme: Palette | str = "telegram") -> str:
     QWidget#header, QWidget#composer {{
         background: {p.bg_header};
     }}
-    QWidget#composer, QWidget#filePreview {{
+    QWidget#composer {{
         background: {p.bg_composer};
         border-top: 1px solid {p.hairline};
     }}
@@ -278,11 +278,6 @@ def stylesheet(theme: Palette | str = "telegram") -> str:
         background: {p.bg_menu};
         border: none;
         border-radius: 12px;
-    }}
-    QFrame#previewCard {{
-        background: {p.bg_input};
-        border: none;
-        border-radius: 10px;
     }}
     QLabel#title {{
         font-size: 17px;

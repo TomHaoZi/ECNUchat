@@ -5,9 +5,13 @@ import hashlib
 from pathlib import Path
 import tarfile
 
-MODULES = ("__init__", "attachments", "call", "desktop_profile", "device", "double_ratchet",
-           "groups", "native_service", "pio", "prekeys", "protocol", "server", "social",
-           "social_api", "store", "voice", "x3dh")
+MODULES = (
+    "__init__", "native_service", "server", "groups", "pio", "social", "social_api",
+    "backend/__init__", "backend/accounts", "backend/blobs", "backend/devices",
+    "backend/groups", "backend/schema", "backend/store",
+    "shared/__init__", "shared/device", "shared/endpoint", "shared/frames",
+    "shared/verification", "shared/wire",
+)
 ROOT = Path(__file__).resolve().parents[1]
 
 

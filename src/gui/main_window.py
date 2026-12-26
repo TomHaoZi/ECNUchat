@@ -10,30 +10,23 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QRectF, Qt, QTimer, QUrl, QVariantAnimation, Signal
+from PySide6.QtCore import QEasingCurve, QEvent, QPoint, Qt, QTimer, QVariantAnimation
 from PySide6.QtGui import (
     QAction,
     QCloseEvent,
-    QColor,
     QCursor,
-    QDesktopServices,
     QGuiApplication,
     QIcon,
-    QImageReader,
     QKeySequence,
-    QPainter,
-    QPainterPath,
-    QPixmap,
 )
 from PySide6.QtWidgets import (
     QDialog,
-    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMainWindow,
     QPushButton,
-    QScrollArea,
     QSplitter,
     QStackedWidget,
     QVBoxLayout,
@@ -41,30 +34,33 @@ from PySide6.QtWidgets import (
 )
 
 import src.gui.widgets as gui_widgets
-from src import PROJECT_NAME
-from src.gui.app_pages import PeoplePanel, ProfileSettings
+from src.gui.app_pages import PeoplePanel
+from src.gui.settings import SettingsPage
+from src.gui.portrait_book import PortraitBook
 from src.gui.moments import MomentBoard
 from src.attachments import MAX_FILE_BYTES, format_size, guess_mime, media_kind
-from src.protocol import ProtocolError, validate_group_name
-from src.gui.chat_view import ConvItem, ConversationList, MessageList, group_flags
-from src.gui.icons import icon, paint_icon
+from src.client_core.conversations import latest_thread, split_dm_conv
+from src.shared.wire import ProtocolError, validate_group_name
+from src.gui.chat_view import ConversationList, MessageList, group_flags
+from src.gui.icons import icon
+from src.gui.attachment_ui import AttachmentPanel, choose_attachment
 from src.gui.people import ContactBook, PeoplePicker, build_directory, people_from_snapshot
 from src.gui.engine_worker import EngineWorker
-from src.gui.releases import VERSION
+from src.gui.sidebar import conversation_items, conversation_title, invitations, search_items, split_request
+from src.gui.history import history_items, message_item
 from src.gui.logic import (
+    drop_orphan_dates,
     ChatItem,
-    classify_row,
     day_label,
-    decode_reply,
     encode_reply,
     finalize_groups,
     hidden_key,
-    list_clock,
-    security_hint,
 )
 from src.gui.theme import PALETTES, THEME_LABELS, THEME_ORDER, Palette, lerp_palette, next_theme, stylesheet
 from src.gui.call_audio import CallCapture, CallPlayback
 from src.gui.call_overlay import CallOverlay
+from src.gui.media_viewer import MediaViewer
+from src.gui.playback import VoicePlayback
 from src.gui.voice_bar import VoiceCapture, VoiceHoldBar
 from src.voice import (
     MIN_VOICE_MS,
@@ -86,7 +82,6 @@ from src.gui.widgets import (
     MessageBubble,
     NewMessageButton,
     SendButton,
-    ToggleSwitch,
     TypingDots,
     ui_font,
 )
@@ -138,175 +133,6 @@ class ConnectionBanner(QWidget):
         self.label.setStyleSheet(f"color:{fg};font-size:12px;background:transparent;")
 
 
-from PySide6.QtWidgets import QMainWindow  # noqa: E402
-
-
-class _PreviewThumb(QWidget):
-    """圆角封面。图片铺满裁切，视频和文件画类型标记。"""
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setFixedSize(56, 56)
-        self._pix = QPixmap()
-        self._kind = "file"
-        self._accent = "#4BA0F5"
-        self._ink = "#FFFFFF"
-
-    def set_content(self, pixmap: QPixmap | None, kind: str, accent: str, ink: str) -> None:
-        self._kind = kind
-        self._accent = accent
-        self._ink = ink
-        self._pix = QPixmap()
-        if pixmap is not None and not pixmap.isNull():
-            dpr = self.devicePixelRatioF() or 1.0
-            side = max(56, int(56 * dpr))
-            scaled = pixmap.scaled(
-                side,
-                side,
-                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-            x = max(0, (scaled.width() - side) // 2)
-            y = max(0, (scaled.height() - side) // 2)
-            cropped = scaled.copy(x, y, min(side, scaled.width()), min(side, scaled.height()))
-            cropped.setDevicePixelRatio(dpr)
-            self._pix = cropped
-        self.update()
-
-    def paintEvent(self, _event) -> None:
-        painter = QPainter(self)
-        try:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-            rect = QRectF(0, 0, self.width(), self.height())
-            path = QPainterPath()
-            path.addRoundedRect(rect, 14, 14)
-            painter.setClipPath(path)
-            if self._pix is not None and not self._pix.isNull():
-                painter.drawPixmap(self.rect(), self._pix)
-            else:
-                painter.fillRect(self.rect(), QColor("#1C2733" if self._kind == "video" else self._accent))
-                if self._kind == "video":
-                    painter.setPen(Qt.PenStyle.NoPen)
-                    painter.setBrush(QColor(255, 255, 255, 230))
-                    triangle = QPainterPath()
-                    cx, cy = self.width() / 2, self.height() / 2
-                    triangle.moveTo(cx - 6, cy - 9)
-                    triangle.lineTo(cx + 10, cy)
-                    triangle.lineTo(cx - 6, cy + 9)
-                    triangle.closeSubpath()
-                    painter.drawPath(triangle)
-                else:
-                    paint_icon(
-                        painter,
-                        "paperclip",
-                        QRectF(16, 16, 24, 24),
-                        self._ink,
-                        self.devicePixelRatioF(),
-                    )
-            painter.setClipping(False)
-            painter.setPen(QColor(255, 255, 255, 40))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 14, 14)
-        finally:
-            painter.end()
-
-
-class FilePreviewBar(QWidget):
-    """发送前的文件卡片：圆角封面、类型和大小，可以滑出取消。"""
-
-    cleared = Signal()
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setObjectName("filePreview")
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self._anim: QVariantAnimation | None = None
-        outer = QHBoxLayout(self)
-        outer.setContentsMargins(12, 10, 12, 4)
-        outer.setSpacing(0)
-        self.card = QFrame()
-        self.card.setObjectName("previewCard")
-        self.card.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        layout = QHBoxLayout(self.card)
-        layout.setContentsMargins(8, 8, 8, 8)
-        layout.setSpacing(10)
-        self.thumb = _PreviewThumb()
-        self.title = ElideLabel()
-        self.title.setObjectName("name")
-        self.meta = QLabel()
-        self.meta.setObjectName("secondary")
-        text = QVBoxLayout()
-        text.setSpacing(2)
-        text.addWidget(self.title)
-        text.addWidget(self.meta)
-        self.cancel = IconButton("close", 32, 16)
-        self.cancel.setToolTip("移除")
-        self.cancel.clicked.connect(self.cleared.emit)
-        layout.addWidget(self.thumb)
-        layout.addLayout(text, 1)
-        layout.addWidget(self.cancel)
-        outer.addWidget(self.card)
-        self.hide()
-
-    def show_file(
-        self,
-        name: str,
-        size_text: str,
-        pixmap: QPixmap | None,
-        kind: str,
-        *,
-        reduce_motion: bool = False,
-        accent: str = "#4BA0F5",
-        ink: str = "#FFFFFF",
-    ) -> None:
-        labels = {"image": "图片", "video": "视频", "file": "文件"}
-        self.title.setText(name)
-        self.title.setToolTip(name)
-        self.meta.setText(f"{labels.get(kind, '文件')} · {size_text}")
-        self.thumb.set_content(pixmap, kind, accent, ink)
-        already = self.isVisible() and self.maximumHeight() > 20
-        self.show()
-        target = max(self.sizeHint().height(), 88)
-        self._slide(self.height() if already else 0, target, reduce_motion, hide=False)
-
-    def apply_palette(self, palette: Palette) -> None:
-        self.thumb.set_content(self.thumb._pix, self.thumb._kind, palette.accent, palette.accent_text)
-        self.cancel.apply_colors(palette.text_secondary, palette.bg_hover)
-
-    def dismiss(self, reduce_motion: bool = False) -> None:
-        if not self.isVisible():
-            return
-        self._slide(self.height(), 0, reduce_motion, hide=True)
-
-    def _slide(self, start: int, end: int, reduce_motion: bool, *, hide: bool) -> None:
-        if self._anim is not None:
-            self._anim.stop()
-        if reduce_motion:
-            self.setMaximumHeight(16777215)
-            if hide:
-                self.hide()
-            else:
-                self.show()
-            return
-        self.setMaximumHeight(max(0, start))
-        anim = QVariantAnimation(self)
-        anim.setStartValue(max(0, start))
-        anim.setEndValue(max(0, end))
-        anim.setDuration(180)
-        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        anim.valueChanged.connect(lambda value: self.setMaximumHeight(max(0, int(value))))
-
-        def finish() -> None:
-            self.setMaximumHeight(16777215)
-            if hide:
-                self.hide()
-
-        anim.finished.connect(finish)
-        self._anim = anim
-        anim.start()
-
-
 class MainWindow(QMainWindow):
     def __init__(self, worker: EngineWorker, initial: dict[str, Any]) -> None:
         super().__init__()
@@ -324,19 +150,15 @@ class MainWindow(QMainWindow):
         self._palette = PALETTES[self.theme]
         self._reduce_motion = bool(initial.get("reduce_motion", False))
         self._connected = bool(initial.get("connected", False))
+        self.portraits = PortraitBook(self.username, self.worker.submit, self)
+        self.portraits.set_online(self._connected)
         self._pane = "list"
         self._compact = False
         self._in_open = False
         self._search_mode = False
-        self._opening_video = False
         self._voice_active = False
         self._voice_cancel = False
         self._voice_limit = False
-        self._voice_token = ""
-        self._voice_sink = None
-        self._voice_buffer = None
-        self._voice_ms = 0
-        self._voice_started = 0.0
         self._call_phase = "idle"
         self._call_peer = ""
         self._call_capture = CallCapture()
@@ -344,6 +166,7 @@ class MainWindow(QMainWindow):
         self._arm_text_send = False
         self._capture = VoiceCapture()
         self._group_hits: list[dict[str, Any]] = []
+        self._results_query = ""
         self._friend_results: list[dict[str, Any]] = []
         self._history_hits: list[dict[str, Any]] = []
         self._typing = False
@@ -390,6 +213,25 @@ class MainWindow(QMainWindow):
         body.setSpacing(0)
         outer.addLayout(body, 1)
 
+        self._build_rail()
+        body.addWidget(self.rail)
+        self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.setHandleWidth(1)
+        body.addWidget(self.splitter, 1)
+        self._build_sidebar()
+        self._build_chat()
+        self._build_extra_pages(body)
+        self.splitter.addWidget(self.chat)
+        self.splitter.setSizes([300, 860])
+        self.splitter.setStretchFactor(0, 0)
+        self.splitter.setStretchFactor(1, 1)
+
+        self._build_overlays(root)
+        self._install_shortcuts()
+        self._show_page(0)
+
+    def _build_rail(self) -> None:
         self._page_index = 0
         self.rail = QWidget()
         self.rail.setObjectName("nav")
@@ -415,13 +257,8 @@ class MainWindow(QMainWindow):
             btn.clicked.connect(lambda checked=False, page=i: self._show_page(page))
             rail.addWidget(btn, alignment=Qt.AlignmentFlag.AlignHCenter)
             self.rail_buttons.append(btn)
-        body.addWidget(self.rail)
 
-        self.splitter = QSplitter(Qt.Orientation.Horizontal)
-        self.splitter.setChildrenCollapsible(False)
-        self.splitter.setHandleWidth(1)
-        body.addWidget(self.splitter, 1)
-
+    def _build_sidebar(self) -> None:
         self.sidebar = QWidget()
         self.sidebar.setObjectName("sidebar")
         self.sidebar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
@@ -477,6 +314,25 @@ class MainWindow(QMainWindow):
         self.conversations.context_key.connect(self._conv_menu)
         chat_page.addWidget(self.conversations)
 
+        self._build_contacts()
+        self.pages = QWidget()
+        pages_layout = QVBoxLayout(self.pages)
+        pages_layout.setContentsMargins(0, 0, 0, 0)
+        self._side_pages = {0: self.page_chat, 1: self.page_contacts}
+        for page in self._side_pages.values():
+            pages_layout.addWidget(page)
+        self.menu_panel = self._build_menu()
+        self.side_stack = QStackedWidget()
+        self.side_stack.setAutoFillBackground(False)
+        self.pages.setAutoFillBackground(False)
+        self.menu_panel.setAutoFillBackground(False)
+        self.side_stack.addWidget(self.pages)
+        self.side_stack.addWidget(self.menu_panel)
+        side.addWidget(self.side_stack, 1)
+        self.page_contacts.hide()
+        self.splitter.addWidget(self.sidebar)
+
+    def _build_contacts(self) -> None:
         self.page_contacts = QWidget()
         contacts_layout = QVBoxLayout(self.page_contacts)
         contacts_layout.setContentsMargins(0, 0, 0, 0)
@@ -484,30 +340,17 @@ class MainWindow(QMainWindow):
         self.contacts.activated_key.connect(self._activate_contact)
         self.contacts.messageRequested.connect(self._open_friend_chat)
         self.contacts.secretRequested.connect(self._open_secret_chat)
-        self.contacts.removeRequested.connect(
-            lambda name: self.worker.submit("friend_remove", username=name)
-        )
-        self.contacts.blockRequested.connect(
-            lambda name: self.worker.submit("friend_block", username=name)
-        )
         self.people_panel = PeoplePanel()
+        for signal in (self.contacts.removeRequested, self.people_panel.cancelClicked,
+                       self.people_panel.removeClicked, self.people_panel.unblockClicked):
+            signal.connect(lambda name: self.worker.submit("friend_remove", username=name))
+        for signal in (self.contacts.blockRequested, self.people_panel.blockClicked):
+            signal.connect(lambda name: self.worker.submit("friend_block", username=name))
         self.people_panel.acceptClicked.connect(
             lambda name: self.worker.submit("friend_respond", username=name, accept=True)
         )
         self.people_panel.rejectClicked.connect(
             lambda name: self.worker.submit("friend_respond", username=name, accept=False)
-        )
-        self.people_panel.cancelClicked.connect(
-            lambda name: self.worker.submit("friend_remove", username=name)
-        )
-        self.people_panel.removeClicked.connect(
-            lambda name: self.worker.submit("friend_remove", username=name)
-        )
-        self.people_panel.blockClicked.connect(
-            lambda name: self.worker.submit("friend_block", username=name)
-        )
-        self.people_panel.unblockClicked.connect(
-            lambda name: self.worker.submit("friend_remove", username=name)
         )
         self.people_panel.messageClicked.connect(self._open_friend_chat)
         self.people_panel.addClicked.connect(
@@ -537,26 +380,7 @@ class MainWindow(QMainWindow):
         contacts_layout.addWidget(self.people_panel)
         contacts_layout.addWidget(self.contacts, 1)
 
-        self.page_settings = self._build_settings()
-
-        self.pages = QWidget()
-        pages_layout = QVBoxLayout(self.pages)
-        pages_layout.setContentsMargins(0, 0, 0, 0)
-        self._side_pages = {0: self.page_chat, 1: self.page_contacts, 3: self.page_settings}
-        for page in self._side_pages.values():
-            pages_layout.addWidget(page)
-        self.menu_panel = self._build_menu()
-        self.side_stack = QStackedWidget()
-        self.side_stack.setAutoFillBackground(False)
-        self.pages.setAutoFillBackground(False)
-        self.menu_panel.setAutoFillBackground(False)
-        self.side_stack.addWidget(self.pages)
-        self.side_stack.addWidget(self.menu_panel)
-        side.addWidget(self.side_stack, 1)
-        self.page_contacts.hide()
-        self.page_settings.hide()
-        self.splitter.addWidget(self.sidebar)
-
+    def _build_chat(self) -> None:
         self.chat = QWidget()
         self.chat.setObjectName("chat")
         self.chat.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
@@ -564,6 +388,31 @@ class MainWindow(QMainWindow):
         chat_layout.setContentsMargins(0, 0, 0, 0)
         chat_layout.setSpacing(0)
 
+        self._build_chat_header()
+        chat_layout.addWidget(self.header)
+
+        self.chat_body = QWidget()
+        self.empty_state = EmptyState(self.chat_body)
+        self.messages = MessageList(self.chat_body)
+        self.messages.retryRequested.connect(self._retry)
+        self.messages.copyRequested.connect(self._copy_item)
+        self.messages.replyRequested.connect(self._reply_to)
+        self.messages.deleteRequested.connect(self._delete_item)
+        self.messages.openRequested.connect(self._open_attachment)
+        self.messages.downloadRequested.connect(self._download_attachment)
+        self.messages.saveRequested.connect(self._save_attachment_item)
+        self.messages.filesDropped.connect(self._on_files_dropped)
+        self.new_button = NewMessageButton(self.chat_body)
+        self.new_button.clicked.connect(self._jump_bottom)
+        chat_layout.addWidget(self.chat_body, 1)
+
+        self._build_composer()
+        self._build_invite_bar()
+        chat_layout.addWidget(self.invite_bar)
+        chat_layout.addWidget(self.composer_bar)
+        self.composer.installEventFilter(self)
+
+    def _build_chat_header(self) -> None:
         self.header = QWidget()
         self.header.setObjectName("header")
         self.header.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
@@ -613,23 +462,8 @@ class MainWindow(QMainWindow):
         self.more_button.setToolTip("更多")
         self.more_button.clicked.connect(self._more_menu)
         header_layout.addWidget(self.more_button)
-        chat_layout.addWidget(self.header)
 
-        self.chat_body = QWidget()
-        self.empty_state = EmptyState(self.chat_body)
-        self.messages = MessageList(self.chat_body)
-        self.messages.retryRequested.connect(self._retry)
-        self.messages.copyRequested.connect(self._copy_item)
-        self.messages.replyRequested.connect(self._reply_to)
-        self.messages.deleteRequested.connect(self._delete_item)
-        self.messages.openRequested.connect(self._open_attachment)
-        self.messages.downloadRequested.connect(self._download_attachment)
-        self.messages.saveRequested.connect(self._save_attachment_item)
-        self.messages.filesDropped.connect(self._on_files_dropped)
-        self.new_button = NewMessageButton(self.chat_body)
-        self.new_button.clicked.connect(self._jump_bottom)
-        chat_layout.addWidget(self.chat_body, 1)
-
+    def _build_composer(self) -> None:
         self.composer_bar = QWidget()
         self.composer_bar.setObjectName("composer")
         self.composer_bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
@@ -658,9 +492,12 @@ class MainWindow(QMainWindow):
         composer_layout.addWidget(self.input_shell, 1)
         composer_layout.addWidget(self.voice_hold, 1)
         composer_layout.addWidget(self.send_button, alignment=Qt.AlignmentFlag.AlignBottom)
-        self.file_preview = FilePreviewBar()
+        self.file_preview = AttachmentPanel(self.chat, self.input_shell, self.emoji_button, composer_layout)
         self.file_preview.cleared.connect(self._clear_staged)
-        chat_layout.addWidget(self.file_preview)
+        self.file_preview.replaceRequested.connect(self._attach)
+        self.file_preview.sendRequested.connect(self.send_current)
+
+    def _build_invite_bar(self) -> None:
         self.invite_bar = QWidget()
         self.invite_bar.setObjectName("composer")
         self.invite_bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
@@ -681,14 +518,16 @@ class MainWindow(QMainWindow):
         invite_layout.addWidget(self.invite_no)
         invite_layout.addWidget(self.invite_ok)
         self.invite_bar.hide()
-        chat_layout.addWidget(self.invite_bar)
-        chat_layout.addWidget(self.composer_bar)
-        self.composer.installEventFilter(self)
+
+    def _build_extra_pages(self, body: QHBoxLayout) -> None:
+        self._settings_return = 0
+        self.page_settings = self._build_settings()
+        body.addWidget(self.page_settings, 1)
         self.moment_board = MomentBoard()
         body.addWidget(self.moment_board, 1)
         self.moment_board.backClicked.connect(lambda: self._leave_moments(0))
         self.moment_board.contactsClicked.connect(lambda: self._leave_moments(1))
-        self.moment_board.settingsClicked.connect(lambda: self._leave_moments(3))
+        self.moment_board.settingsClicked.connect(self._edit_my_profile)
         self.moment_board.composer.postRequested.connect(
             lambda body, image, visibility: self.worker.submit(
                 "moment_post", body=body, image=image, visibility=visibility
@@ -703,11 +542,8 @@ class MainWindow(QMainWindow):
         self.moment_board.deleteClicked.connect(
             lambda moment_id: self.worker.submit("moment_delete", id=moment_id)
         )
-        self.splitter.addWidget(self.chat)
-        self.splitter.setSizes([300, 860])
-        self.splitter.setStretchFactor(0, 0)
-        self.splitter.setStretchFactor(1, 1)
 
+    def _build_overlays(self, root: QWidget) -> None:
         self.emoji_panel = EmojiPanel(self.chat)
         self.emoji_panel.chosen.connect(self._insert_emoji)
 
@@ -720,11 +556,30 @@ class MainWindow(QMainWindow):
         self._hold_timer = QTimer(self)
         self._hold_timer.setInterval(80)
         self._hold_timer.timeout.connect(self._poll_hold)
-        self._play_timer = QTimer(self)
-        self._play_timer.setInterval(80)
-        self._play_timer.timeout.connect(self._poll_playback)
+        self.voice_player = VoicePlayback(self.messages, self.worker.submit, self.show_toast)
+        self.viewer = MediaViewer(self, self.worker.submit, self.show_toast, self.voice_player)
         self._toast_anim: QVariantAnimation | None = None
+        self._typing_anim = QVariantAnimation(self)
+        self._typing_anim.setStartValue(0.0)
+        self._typing_anim.setEndValue(1.0)
+        self._typing_anim.setDuration(900)
+        self._typing_anim.setLoopCount(-1)
+        self._typing_anim.valueChanged.connect(self._on_typing_phase)
+        # Calls must remain accessible while the full-width settings or feed is open.
+        self.call_overlay = CallOverlay(root)
+        for view in (self.conversations, self.contacts.list, self.messages):
+            view.portraits = self.portraits
+            self.portraits.changed.connect(view.viewport().update)
+        self.header_avatar.bind_portraits(self.portraits)
+        self.call_overlay.avatar.bind_portraits(self.portraits)
+        self.moment_board.portraits = self.portraits
+        self.call_overlay.acceptClicked.connect(self._accept_call)
+        self.call_overlay.rejectClicked.connect(lambda: self.worker.submit("call_reject"))
+        self.call_overlay.hangupClicked.connect(lambda: self.worker.submit("call_hangup"))
+        self.chat.installEventFilter(self)
+        self.chat_body.installEventFilter(self)
 
+    def _install_shortcuts(self) -> None:
         find_action = QAction(self)
         find_action.setShortcut(QKeySequence.StandardKey.Find)
         find_action.triggered.connect(self._focus_search)
@@ -734,19 +589,6 @@ class MainWindow(QMainWindow):
             action.setShortcut(QKeySequence(f"Ctrl+{index}"))
             action.triggered.connect(lambda _checked=False, theme=name: self.apply_theme(theme))
             self.addAction(action)
-        self._typing_anim = QVariantAnimation(self)
-        self._typing_anim.setStartValue(0.0)
-        self._typing_anim.setEndValue(1.0)
-        self._typing_anim.setDuration(900)
-        self._typing_anim.setLoopCount(-1)
-        self._typing_anim.valueChanged.connect(self._on_typing_phase)
-        self.call_overlay = CallOverlay(self.chat)
-        self.call_overlay.acceptClicked.connect(self._accept_call)
-        self.call_overlay.rejectClicked.connect(lambda: self.worker.submit("call_reject"))
-        self.call_overlay.hangupClicked.connect(lambda: self.worker.submit("call_hangup"))
-        self.chat.installEventFilter(self)
-        self.chat_body.installEventFilter(self)
-        self._show_page(0)
 
     def _build_menu(self) -> QWidget:
         panel = QWidget()
@@ -796,72 +638,24 @@ class MainWindow(QMainWindow):
         self._set_palette(self._palette)
         self.side_stack.setCurrentWidget(self.menu_panel)
 
-    def _build_settings(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 4, 0, 12)
-        layout.setSpacing(2)
-        hint = QLabel("主题")
-        hint.setObjectName("section")
-        hint.setContentsMargins(16, 4, 16, 0)
-        layout.addWidget(hint)
-        theme_row = QHBoxLayout()
-        theme_row.setContentsMargins(12, 0, 12, 4)
-        theme_row.setSpacing(2)
-        self.theme_buttons: dict[str, QPushButton] = {}
-        for name in THEME_ORDER:
-            button = QPushButton(THEME_LABELS[name])
-            button.setCursor(Qt.CursorShape.PointingHandCursor)
-            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            button.setFixedHeight(32)
-            button.clicked.connect(lambda _checked=False, theme=name: self.apply_theme(theme))
-            self.theme_buttons[name] = button
-            theme_row.addWidget(button)
-        theme_row.addStretch(1)
-        layout.addLayout(theme_row)
-        row = QHBoxLayout()
-        row.setContentsMargins(16, 6, 16, 6)
-        label = QLabel("减少动态效果")
-        self.motion_switch = ToggleSwitch()
-        self.motion_switch.setChecked(self._reduce_motion)
-        self.motion_switch.toggled.connect(self.set_reduce_motion)
-        row.addWidget(label)
-        row.addStretch(1)
-        row.addWidget(self.motion_switch)
-        layout.addLayout(row)
-        self.profile_settings = ProfileSettings()
-        self.profile_settings.profileSaved.connect(
-            lambda name, bio, avatar: self.worker.submit(
-                "profile_set", display_name=name, bio=bio, avatar=avatar
-            )
-        )
-        self.profile_settings.privacySaved.connect(
-            lambda privacy: self.worker.submit("privacy_set", **dict(privacy))
-        )
-        layout.addWidget(self.profile_settings)
-        update_row = QHBoxLayout()
-        update_row.setContentsMargins(16, 12, 16, 0)
-        update_row.addWidget(QLabel(f"ECNUchat  {VERSION}"))
-        update_row.addStretch(1)
-        self.update_button = QPushButton("检查更新")
-        self.update_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        update_row.addWidget(self.update_button)
-        layout.addLayout(update_row)
-        about = QLabel(PROJECT_NAME)
-        about.setObjectName("caption")
-        about.setContentsMargins(16, 18, 16, 0)
-        layout.addWidget(about)
-        layout.addStretch(1)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setWidget(page)
-        scroll.viewport().setAutoFillBackground(False)
-        return scroll
+    def _build_settings(self) -> SettingsPage:
+        page = SettingsPage(self.username, self._reduce_motion)
+        page.backClicked.connect(lambda: self._show_page(self._settings_return))
+        page.themeRequested.connect(self.apply_theme)
+        page.motion_switch.toggled.connect(self.set_reduce_motion)
+        page.profileSaved.connect(lambda profile: self.worker.submit("profile_set", **profile))
+        page.privacySaved.connect(lambda privacy: self.worker.submit("privacy_set", **privacy))
+        self.update_button = page.update_button
+        return page
+
+    def _edit_my_profile(self) -> None:
+        self.page_settings.select(0)
+        self._leave_moments(3)
 
     def eventFilter(self, watched, event):
         if watched is self.chat and event.type() == QEvent.Type.Resize:
+            if self._staged:
+                self.file_preview.setGeometry(self.chat.rect())
             self._place_call_overlay()
         if watched is self.chat_body and event.type() == QEvent.Type.Resize:
             self._place_overlays()
@@ -884,7 +678,12 @@ class MainWindow(QMainWindow):
     def _place_call_overlay(self) -> None:
         if not hasattr(self, "call_overlay"):
             return
-        self.call_overlay.setGeometry(self.chat.rect())
+        root = self.centralWidget()
+        rect = root.rect()
+        if self.chat.isVisibleTo(root):
+            rect = self.chat.rect()
+            rect.moveTopLeft(self.chat.mapTo(root, QPoint()))
+        self.call_overlay.setGeometry(rect)
         if self.call_overlay.isVisible():
             self.call_overlay.raise_()
 
@@ -904,6 +703,10 @@ class MainWindow(QMainWindow):
     def apply_theme(self, theme: str, *, persist: bool = True, animate: bool = True) -> None:
         if theme not in PALETTES:
             theme = "telegram"
+        if self._theme_anim is not None:
+            self._theme_anim.stop()
+            self._theme_anim.deleteLater()
+            self._theme_anim = None
         self.theme = theme
         target = PALETTES[theme]
         if persist:
@@ -947,7 +750,6 @@ class MainWindow(QMainWindow):
         self.voice_hold.apply_palette(palette)
         if hasattr(self, "call_overlay"):
             self.call_overlay.apply_palette(palette)
-        self.motion_switch.apply_palette(palette)
         gui_widgets.AVATAR_RING = palette.bg_side
         self.self_avatar.online_color = palette.online
         self.header_avatar.online_color = palette.online
@@ -976,7 +778,6 @@ class MainWindow(QMainWindow):
             self.compose_button,
             self.menu_button,
             self.side_back,
-            self.file_preview.cancel,
         ):
             button.apply_colors(muted, hover)
         self.file_preview.apply_palette(palette)
@@ -984,18 +785,7 @@ class MainWindow(QMainWindow):
         for index, nav in enumerate((self.nav_chat, self.nav_contacts, self.nav_moments, self.nav_settings)):
             nav.apply_nav(palette.accent, palette.text, muted, hover, palette.unread)
             nav.set_active(index == self._page_index)
-        self.profile_settings.apply_palette(palette.accent, palette.accent_text)
-        for name, button in self.theme_buttons.items():
-            chosen = name == self.theme or palette.name == name
-            color = palette.accent if chosen else palette.text
-            weight = "600" if chosen else "400"
-            button.setStyleSheet(
-                "QPushButton {"
-                f"background:transparent; color:{color}; border:none; border-radius:0; "
-                f"padding:6px 10px; font-weight:{weight};"
-                "}"
-                f"QPushButton:hover {{ background:{palette.bg_hover}; }}"
-            )
+        self.page_settings.apply_palette(palette, self.theme)
         if self._fp is not None:
             self._fp.apply_palette(palette)
         self._refresh_badges()
@@ -1006,13 +796,24 @@ class MainWindow(QMainWindow):
         self._show_page(index)
 
     def _show_page(self, index: int) -> None:
+        if (index == 2) != (self._page_index == 2):
+            self.moment_board.set_loading(index == 2)
+            self.worker.submit("moment_view", visible=index == 2)
+        if index == 3 and self._page_index != 3:
+            self._settings_return = self._page_index
         self._page_index = index
         titles = ("消息", "联系人", "朋友圈", "设置")
         self.side_title.setText(titles[index])
         for i, page in self._side_pages.items():
             page.setVisible(i == index)
-        self.splitter.setVisible(index != 2)
+        self.splitter.setVisible(index in (0, 1))
+        self.page_settings.setVisible(index == 3)
         self.moment_board.setVisible(index == 2)
+        self._place_call_overlay()
+        if self.current_conv and self.chat.isVisibleTo(self.centralWidget()) and self.unread.get(self.current_conv):
+            self.unread[self.current_conv] = 0
+            self.worker.submit("mark_read", unread=dict(self.unread))
+            self.rebuild_conversations()
         on_chats = index == 0
         on_contacts = index == 1
         self.menu_button.setVisible(self._compact and on_chats)
@@ -1045,119 +846,46 @@ class MainWindow(QMainWindow):
 
     def update_snapshot(self, data: dict[str, Any]) -> None:
         self.snapshot_data = data
+        self.portraits.sync(data)
         if not self.search.text().strip():
             self.rebuild_conversations()
+        elif self._history_hits:
+            privacy = data.get("conversation_privacy") or {}
+            visible = [row for row in self._history_hits if privacy.get(row.get("conv")) != "high"]
+            if len(visible) != len(self._history_hits):
+                self._history_hits = visible
+                self._render_search()
         if self.page_contacts.isVisible():
             self.rebuild_contacts()
             self._fill_people()
         if "profile" in data:
-            self.moment_board.set_context(self.username, data.get("profile") or {})
-        if "moments" in data:
+            self.moment_board.set_context(self.username, {**(data.get("profile") or {}),
+                                                         "avatar": self.portraits.own})
+        if self._page_index == 2 and "moments" in data:
             self.moment_board.set_moments(list(data.get("moments") or []))
         conv = self.current_conv or ""
         if conv.startswith("invite:") and conv[7:] in self.snapshot_data.get("groups", {}):
             self.open_conversation(f"group:{conv[7:]}")
         elif conv.startswith("joining:") and conv[8:] in self.snapshot_data.get("groups", {}):
             self.open_conversation(f"group:{conv[8:]}")
-        if "profile" in data and hasattr(self, "profile_settings"):
-            profile = dict(data.get("profile") or {})
-            self.profile_settings.set_profile(profile)
-            self.profile_settings.set_privacy(dict(data.get("privacy") or {}))
+        self.page_settings.sync(data)
+        if data.get("profile"):
+            profile = dict(data["profile"])
             display = str(profile.get("display_name") or self.username)
             self.menu_name.setText(display)
-            self.self_avatar.set_person(display, online=True, avatar=str(profile.get("avatar") or ""))
-            self.rail_avatar.set_person(display, online=self._connected, avatar=str(profile.get("avatar") or ""))
+            self.self_avatar.set_person(display, online=True, avatar=self.portraits.own)
+            self.rail_avatar.set_person(display, online=self._connected, avatar=self.portraits.own)
         if self.current_conv:
             self.update_header()
         self._refresh_badges()
 
     def rebuild_conversations(self) -> None:
-        privacy = self.snapshot_data.get("conversation_privacy") or {}
-        recent = {row["conv"]: row for row in self.snapshot_data.get("recent", [])}
-        keys = set(recent)
-        groups = self.snapshot_data.get("groups", {})
-        keys.update(f"group:{name}" for name in groups)
-        threads = self.snapshot_data.get("threads") or {}
-        keys.update(threads)
-        threaded_peers = {
-            str(info.get("peer")) for info in threads.values() if isinstance(info, dict) and info.get("peer")
-        }
-        keys.update(
-            f"dm:{name}"
-            for name in self.snapshot_data.get("sessions", {})
-            if name not in threaded_peers
-        )
-        for item in self.snapshot_data.get("group_incoming") or []:
-            name = str(item.get("group") or "")
-            if name and name not in groups:
-                keys.add(f"invite:{name}")
-        for item in self.snapshot_data.get("group_joining") or []:
-            name = str(item.get("group") or "")
-            if name and name not in groups:
-                keys.add(f"joining:{name}")
-        for item in self.snapshot_data.get("group_requests") or []:
-            name = str(item.get("group") or "")
-            user = str(item.get("username") or "")
-            if name and user:
-                keys.add(f"request:{user}:{name}")
-        if self.current_conv and not str(self.current_conv).startswith(("find:", "wait:")):
-            keys.add(self.current_conv)
-        ordered = sorted(
-            keys,
-            key=lambda key: (
-                0 if key in self._pins else 1,
-                0 if str(key).startswith(("invite:", "request:")) else 1,
-                -(recent.get(key, {}).get("ts", 0)),
-                key,
-            ),
-        )
-        online = set(self.snapshot_data.get("online", []))
-        items: list[ConvItem] = []
-        for conv in ordered:
-            row = recent.get(conv, {})
-            kind = "dm" if str(conv).startswith("dm:") else "group"
-            peer = conv[3:].split("#", 1)[0] if kind == "dm" else ""
-            preview = "私密会话" if privacy.get(conv) == "high" else str(row.get("body", "") or "")
-            if str(conv).startswith("invite:"):
-                preview = preview or self._invite_preview(conv[7:])
-            elif str(conv).startswith("request:"):
-                user, _group = self._split_request(conv)
-                preview = preview or f"{user} 申请加入"
-            elif str(conv).startswith("joining:"):
-                preview = preview or "正在加入"
-            elif kind == "group" and not preview:
-                preview = "还没有消息"
-            items.append(
-                ConvItem(
-                    key=conv,
-                    title=self.conv_title(conv),
-                    preview=preview,
-                    ts=float(row.get("ts", 0) or 0),
-                    online=kind == "dm" and peer in online,
-                    unread=self.unread.get(conv, 0),
-                    pinned=conv in self._pins,
-                    muted=conv in self._mutes,
-                    kind=kind,
-                    clock=list_clock(float(row.get("ts", 0) or 0)),
-                )
-            )
+        items = conversation_items(self.snapshot_data, self.current_conv, self.unread, self._pins, self._mutes)
         self.conversations.set_items(items, self.current_conv)
 
     def known_people(self) -> list[dict]:
         """联系人页只列好友。没有好友快照时，退回原来的通讯录。"""
-        friends = self.snapshot_data.get("friends")
-        if friends is None:
-            data = dict(self.snapshot_data)
-            data["directory"] = list(self.directory)
-            return people_from_snapshot(data, self.username)
-        online = set(self.snapshot_data.get("online", []))
-        rows = []
-        for item in friends:
-            name = str(item.get("username") or "")
-            if not name or name == self.username:
-                continue
-            rows.append({"name": name, "online": name in online})
-        return sorted(rows, key=lambda row: row["name"].lower())
+        return people_from_snapshot(self.snapshot_data, self.username, self.directory)
 
     def rebuild_contacts(self) -> None:
         query = self.search.text().strip() if self.page_contacts.isVisible() else ""
@@ -1173,52 +901,7 @@ class MainWindow(QMainWindow):
             self.people_panel.hide()
             return
         query = self.search.text().strip().lower() if self.page_contacts.isVisible() else ""
-        invites = list(self.snapshot_data.get("group_incoming") or [])
-        outgoing = list(self.snapshot_data.get("group_outgoing") or [])
-        requests = list(self.snapshot_data.get("group_requests") or [])
-        if query:
-            invites = [
-                item
-                for item in invites
-                if query in str(item.get("group") or "").lower()
-                or query in str(item.get("inviter") or "").lower()
-            ]
-            outgoing = [
-                item
-                for item in outgoing
-                if query in str(item.get("group") or "").lower()
-                or query in str(item.get("username") or "").lower()
-            ]
-            requests = [
-                item
-                for item in requests
-                if query in str(item.get("group") or "").lower()
-                or query in str(item.get("username") or "").lower()
-            ]
-        results = list(self._friend_results) if query else []
-        incoming = list(self.snapshot_data.get("incoming") or [])
-        friend_outgoing = list(self.snapshot_data.get("outgoing") or [])
-        blocked = list(self.snapshot_data.get("blocked") or [])
-        rejected = list(self.snapshot_data.get("rejected") or [])
-        has_content = bool(
-            results or incoming or friend_outgoing or blocked or rejected or invites or outgoing or requests
-        )
-        self.people_panel.setVisible(has_content)
-        if not has_content:
-            return
-        self.people_panel.set_model(
-            friends=[],
-            show_friends=False,
-            incoming=incoming,
-            outgoing=friend_outgoing,
-            blocked=blocked,
-            rejected=rejected,
-            results=results,
-            group_invites=invites,
-            group_outgoing=outgoing,
-            group_requests=requests,
-            group_results=list(self._group_hits) if query else [],
-        )
+        self.people_panel.show_results(self.snapshot_data, query, self._friend_results, self._group_hits)
 
     def _dm_allowed(self, username: str) -> bool:
         if "friends" not in self.snapshot_data:
@@ -1240,38 +923,7 @@ class MainWindow(QMainWindow):
             self.rail_buttons[1].set_badge(pending)
 
     def conv_title(self, conv: str) -> str:
-        if conv.startswith("invite:"):
-            return conv[7:]
-        if conv.startswith("joining:"):
-            return conv[8:]
-        if conv.startswith("find:"):
-            return conv[5:]
-        if conv.startswith("wait:"):
-            return conv[5:]
-        if conv.startswith("request:"):
-            return conv.split(":", 2)[-1]
-        if conv.startswith("group:"):
-            return conv[6:]
-        if conv.startswith("dm:"):
-            peer, _, tid = conv[3:].partition("#")
-            if tid:
-                info = (self.snapshot_data.get("threads") or {}).get(conv) or {}
-                return str(info.get("title") or peer)
-            return peer
-        return conv
-
-    @staticmethod
-    def _split_request(conv: str) -> tuple[str, str]:
-        user, _sep, group = conv[len("request:") :].partition(":")
-        if not group:
-            return "", user
-        return user, group
-
-    def _invite_preview(self, name: str) -> str:
-        for item in self.snapshot_data.get("group_incoming") or []:
-            if str(item.get("group") or "") == name:
-                return f"{item.get('inviter') or '好友'} 邀请你加入"
-        return "邀请你加入"
+        return conversation_title(self.snapshot_data, conv)
 
     def _activate_key(self, key: str) -> None:
         if key.startswith("find:"):
@@ -1295,23 +947,14 @@ class MainWindow(QMainWindow):
             self.open_conversation(key)
 
     def _dm_peer(self, conv: str) -> str:
-        return conv[3:].split("#", 1)[0] if conv.startswith("dm:") else conv
+        return split_dm_conv(conv)[0] if conv.startswith("dm:") else conv
 
     def _latest_thread(self, name: str) -> str | None:
-        threads = self.snapshot_data.get("threads") or {}
-        convs = [
-            conv
-            for conv, info in threads.items()
-            if isinstance(info, dict) and info.get("peer") == name
-        ]
-        if not convs:
-            return None
-        convs.sort(key=lambda conv: float((threads.get(conv) or {}).get("created") or 0))
-        return convs[-1]
+        return latest_thread(self.snapshot_data.get("threads") or {}, name)
 
     def _open_friend_chat(self, name: str) -> None:
         """点好友打开最近的一条聊天；还没有聊天就开一条普通聊天。"""
-        name = name.split("#", 1)[0]
+        name = split_dm_conv(name)[0]
         latest = self._latest_thread(name)
         self._show_page(0)
         if latest:
@@ -1324,7 +967,7 @@ class MainWindow(QMainWindow):
         self.worker.submit("create_thread", username=name, level="low")
 
     def _open_secret_chat(self, name: str) -> None:
-        name = name.split("#", 1)[0]
+        name = split_dm_conv(name)[0]
         self.worker.submit("create_thread", username=name, level="high")
 
     def open_conversation(self, conv: str) -> None:
@@ -1354,7 +997,7 @@ class MainWindow(QMainWindow):
             self.unread[conv] = 0
             self._pending_new = 0
             self.new_button.set_count(0)
-            self.worker.submit("mark_read", unread=self.unread)
+            self.worker.submit("mark_read", unread=dict(self.unread))
             self.worker.submit("set_ui", current_conv=conv)
             self._pane = "chat"
             self.info_button.setEnabled(conv.startswith("dm:"))
@@ -1381,6 +1024,8 @@ class MainWindow(QMainWindow):
         self.header.setVisible(bool(self.current_conv))
         level = (self.snapshot_data.get("conversation_privacy") or {}).get(self.current_conv, "low")
         self.messages.set_private_media(level == "high")
+        if self._staged:
+            self.file_preview.set_private(level == "high")
         if not self.current_conv:
             self.chat_title.setText("")
             self.chat_subtitle.setText("")
@@ -1394,7 +1039,7 @@ class MainWindow(QMainWindow):
         self.header_avatar.show()
         conv = self.current_conv
         pending = conv.startswith(("invite:", "request:"))
-        self.composer_bar.setVisible(conv.startswith(("dm:", "group:")))
+        self.composer_bar.setVisible(not self._staged and conv.startswith(("dm:", "group:")))
         self.invite_bar.setVisible(pending)
         self.info_button.setEnabled(conv.startswith("dm:"))
         self.info_button.setVisible(conv.startswith("dm:"))
@@ -1415,11 +1060,11 @@ class MainWindow(QMainWindow):
             self.chat_title.setText(name)
             self.chat_subtitle.setText("等待你同意")
             self.header_avatar.set_person(name, group=True)
-            self.invite_text.setText(self._invite_preview(name))
+            self.invite_text.setText(invitations(self.snapshot_data).get(name, "邀请你加入"))
             self.invite_ok.setText("同意")
             self.invite_no.show()
         elif conv.startswith("request:"):
-            user, name = self._split_request(conv)
+            user, name = split_request(conv)
             self.chat_title.setText(name)
             self.chat_subtitle.setText(f"{user} 申请加入")
             self.header_avatar.set_person(name, group=True)
@@ -1444,7 +1089,7 @@ class MainWindow(QMainWindow):
         if conv.startswith("invite:"):
             self.worker.submit("group_respond", group=conv[7:], accept=True)
         elif conv.startswith("request:"):
-            user, group = self._split_request(conv)
+            user, group = split_request(conv)
             self.worker.submit("group_approve", group=group, username=user, accept=True)
 
     def _invite_reject(self) -> None:
@@ -1452,63 +1097,27 @@ class MainWindow(QMainWindow):
         if conv.startswith("invite:"):
             self.worker.submit("group_respond", group=conv[7:], accept=False)
         elif conv.startswith("request:"):
-            user, group = self._split_request(conv)
+            user, group = split_request(conv)
             self.worker.submit("group_deny", group=group, username=user)
 
     def _open_known_group(self, name: str) -> None:
         self._show_page(0)
         self.open_conversation(f"group:{name}")
 
-    def show_history(self, conv: str, rows: list[dict[str, Any]]) -> None:
+    def show_history(self, conv: str, rows: list[dict[str, Any]] | dict[str, Any]) -> None:
         if conv != self.current_conv:
             return
-        items: list[ChatItem] = []
-        bubbles: dict[str, MessageBubble] = {}
-        self._append_rows(items, rows, bubbles)
-        extra: list[dict[str, Any]] = []
-        for pending in self.snapshot_data.get("pending", []):
-            if pending.get("conv") != conv:
-                continue
-            local_id = str(pending["local_id"])
-            matched = None
-            for item in items:
-                if item.local_id == local_id:
-                    matched = item
-                    break
-                if (
-                    matched is None
-                    and item.kind == "message"
-                    and item.mine
-                    and not item.local_id
-                    and item.raw == str(pending.get("body") or "")
-                ):
-                    matched = item
-            if matched is not None:
-                matched.state = str(pending.get("state") or matched.state)
-                matched.local_id = local_id
-                matched.key = local_id
-                pending_attachment = pending.get("attachment")
-                if matched.attachment is None and isinstance(pending_attachment, dict):
-                    matched.attachment = pending_attachment
-                    matched.body = str(pending_attachment.get("caption") or matched.body)
-                if matched.attachment and matched.state == "sending":
-                    matched.progress = max(0.0, matched.progress)
-                bubbles[local_id] = MessageBubble(matched, self._on_bubble_state, self)
-                continue
-            extra.append(
-                {
-                    "sender": self.username,
-                    "body": pending["body"],
-                    "ts": pending["ts"],
-                    "state": pending["state"],
-                    "local_id": local_id,
-                    "attachment": pending.get("attachment"),
-                }
-            )
-        if extra:
-            self._append_rows(items, extra, bubbles)
-        finalize_groups(items, is_group=conv.startswith("group:"))
-        self.bubbles = bubbles
+        if isinstance(rows, dict):
+            pending_rows = rows["pending"]
+            rows = rows["messages"]
+        else:
+            # Support earlier workers which supplied pending rows in the snapshot.
+            pending_rows = self.snapshot_data.get("pending", [])
+        items = history_items(conv, self.username, rows, pending_rows, self._hidden)
+        self.bubbles = {
+            item.local_id: MessageBubble(item, self._on_bubble_state, self)
+            for item in items if item.local_id
+        }
         self.messages.set_messages(items)
         self.empty_state.setVisible(False)
         self.messages.setVisible(True)
@@ -1518,48 +1127,6 @@ class MainWindow(QMainWindow):
             self._play_switch()
         QTimer.singleShot(0, lambda: self.messages.smooth_scroll_to_bottom(animated=False))
         self._place_overlays()
-
-    def _append_rows(self, items: list[ChatItem], rows: list[dict[str, Any]], bubbles: dict[str, MessageBubble]) -> None:
-        conv = self.current_conv or ""
-        for row in rows:
-            sender = str(row.get("sender", ""))
-            raw = str(row.get("body", ""))
-            ts = float(row.get("ts") or time.time())
-            local_id = str(row.get("local_id") or "")
-            attachment = row.get("attachment") if isinstance(row.get("attachment"), dict) else None
-            shown = str(attachment.get("caption") or "") if attachment else raw
-            if hidden_key(conv, sender, ts, raw) in self._hidden:
-                continue
-            kind = classify_row(sender, shown, str(row.get("kind") or ""))
-            day = day_label(ts)
-            if not items or items[-1].kind == "date" or getattr(self, "_last_day", None) != day:
-                if not items or items[-1].body != day or items[-1].kind != "date":
-                    if not any(item.kind == "date" and item.body == day for item in items):
-                        items.append(ChatItem(kind="date", body=day, ts=ts, key=f"date:{day}:{len(items)}"))
-            author, quote, text = ("", "", shown)
-            if kind == "message":
-                author, quote, text = decode_reply(shown)
-            state = str(row.get("state") or "accepted")
-            item = ChatItem(
-                sender=sender,
-                mine=sender == self.username and kind == "message",
-                ts=ts,
-                kind=kind,
-                body=text if kind == "message" else shown,
-                raw=raw,
-                state=state,
-                local_id=local_id,
-                reply_author=author,
-                reply_text=quote,
-                hint=security_hint(shown) or "",
-                key=local_id or f"{ts:.3f}:{sender}:{len(items)}:{raw[:12]}",
-                anim=1.0,
-                attachment=attachment,
-                progress=0.0 if attachment and state == "sending" else -1.0,
-            )
-            items.append(item)
-            if local_id:
-                bubbles[local_id] = MessageBubble(item, self._on_bubble_state, self)
 
     def append_message(
         self,
@@ -1573,28 +1140,10 @@ class MainWindow(QMainWindow):
         animate: bool = True,
         attachment: dict[str, Any] | None = None,
     ) -> MessageBubble:
-        mapped = classify_row(sender, body, "error" if kind == "error" else kind)
-        if kind == "error":
-            mapped = "security"
-        author, quote, text = ("", "", body)
-        if mapped == "message":
-            author, quote, text = decode_reply(body)
-        item = ChatItem(
-            sender=sender,
-            mine=mine and mapped == "message",
-            ts=timestamp,
-            kind=mapped,
-            body=text if mapped == "message" else body,
-            raw=body,
-            state=state,
-            local_id=local_id or "",
-            reply_author=author,
-            reply_text=quote,
-            hint=security_hint(body) or "",
-            key=local_id or uuid.uuid4().hex,
-            anim=0.0 if animate and not self._reduce_motion else 1.0,
-            attachment=attachment,
-            progress=0.0 if attachment and state == "sending" else -1.0,
+        item = message_item(
+            sender, body, timestamp, mine=mine, state=state, kind=kind,
+            local_id=local_id or "", key=local_id or uuid.uuid4().hex,
+            animate=animate and not self._reduce_motion, attachment=attachment,
         )
         items = [existing for existing in self.messages.items() if existing.kind != "typing"]
         day = day_label(timestamp)
@@ -1778,6 +1327,10 @@ class MainWindow(QMainWindow):
             if conv and conv == self.current_conv and attachment and local_id:
                 self._upsert_incoming_file(local_id, sender, attachment, "sending", create=True)
             return
+        if conv and conv not in self._mutes and (conv != self.current_conv or self._page_index in (2, 3)):
+            # Keep the backing conversation up to date without reading it behind another page.
+            self.unread[conv] = self.unread.get(conv, 0) + 1
+            self.worker.submit("mark_read", unread=dict(self.unread))
         if kind == "file" and attachment and local_id:
             if self._upsert_incoming_file(
                 local_id,
@@ -1800,11 +1353,6 @@ class MainWindow(QMainWindow):
                 animate=True,
                 attachment=attachment,
             )
-        elif conv:
-            if conv not in self._mutes:
-                self.unread[conv] = self.unread.get(conv, 0) + 1
-            self.worker.submit("mark_read", unread=self.unread)
-            self.rebuild_conversations()
         if item.get("error"):
             self.show_toast(str(item["error"]), error=True)
 
@@ -1839,21 +1387,19 @@ class MainWindow(QMainWindow):
 
     def perform_search(self) -> None:
         query = self.search.text().strip()
+        if not query or (self._results_query and self._results_query != query):
+            self._group_hits = []
+            self._friend_results = []
+        self._results_query = query
         if self.page_contacts.isVisible():
-            if not query:
-                self._group_hits = []
             self.rebuild_contacts()
             self._fill_people()
             if query:
-                self._friend_results = []
                 self.worker.submit("search_users", query=query)
                 self.worker.submit("search_groups", query=query)
-            else:
-                self._friend_results = []
             return
         if not query:
             self._search_mode = False
-            self._group_hits = []
             self._history_hits = []
             self.rebuild_conversations()
             return
@@ -1863,87 +1409,24 @@ class MainWindow(QMainWindow):
         self.worker.submit("search", query=query)
         self.worker.submit("search_groups", query=query)
 
-    def show_search_results(self, rows: list[dict[str, Any]]) -> None:
-        if not self.search.text().strip() or self.page_contacts.isVisible():
+    def show_search_results(self, rows: list[dict[str, Any]] | dict) -> None:
+        query = self.search.text().strip()
+        if not query or self.page_contacts.isVisible():
             return
+        if isinstance(rows, dict):
+            if rows.get("query") != query:
+                return
+            rows = rows["rows"]
         privacy = self.snapshot_data.get("conversation_privacy") or {}
         self._history_hits = [row for row in rows if privacy.get(row.get("conv")) != "high"]
         self._search_mode = True
         self._render_search()
 
-    def _local_search_rows(self, query: str) -> list[dict[str, Any]]:
-        needle = query.strip().lower()
-        rows: list[dict[str, Any]] = []
-        for name in self.snapshot_data.get("groups", {}):
-            if needle in str(name).lower():
-                rows.append({"conv": f"group:{name}", "body": "群聊", "ts": 0})
-        for item in self.snapshot_data.get("group_incoming") or []:
-            name = str(item.get("group") or "")
-            inviter = str(item.get("inviter") or "")
-            if name and (needle in name.lower() or needle in inviter.lower()):
-                rows.append({"conv": f"invite:{name}", "body": f"{inviter} 邀请你加入", "ts": 0})
-        for person in self.known_people():
-            name = str(person.get("name") or "")
-            if name and needle in name.lower():
-                rows.append({"conv": f"dm:{name}", "body": "联系人", "ts": 0})
-        return rows
-
-    def _rows_from_group_hits(self, query: str) -> list[dict[str, Any]]:
-        needle = query.strip().lower()
-        rows: list[dict[str, Any]] = []
-        for item in self._group_hits:
-            name = str(item.get("name") or "")
-            if not name or needle not in name.lower():
-                continue
-            relation = str(item.get("relation") or "")
-            if relation == "member":
-                rows.append({"conv": f"group:{name}", "body": "群聊", "ts": 0})
-            elif relation == "invited":
-                inviter = str(item.get("inviter") or "好友")
-                rows.append({"conv": f"invite:{name}", "body": f"{inviter} 邀请你加入", "ts": 0})
-            elif relation == "requested":
-                rows.append({"conv": f"wait:{name}", "body": "已申请，等待对方同意", "ts": 0})
-            elif relation == "joining":
-                rows.append({"conv": f"joining:{name}", "body": "正在加入", "ts": 0})
-            else:
-                via = str(item.get("via") or "好友")
-                size = item.get("size") or 0
-                rows.append(
-                    {
-                        "conv": f"find:{name}",
-                        "body": f"{via} 的群 · {size} 人 · 申请加入",
-                        "ts": 0,
-                    }
-                )
-        return rows
-
     def _render_search(self) -> None:
         query = self.search.text().strip()
         if not query or self.page_contacts.isVisible():
             return
-        merged: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        for row in (
-            list(self._history_hits)
-            + self._local_search_rows(query)
-            + self._rows_from_group_hits(query)
-        ):
-            conv = str(row.get("conv") or "")
-            if not conv or conv in seen:
-                continue
-            seen.add(conv)
-            merged.append(row)
-        items = [
-            ConvItem(
-                key=str(row["conv"]),
-                title=self.conv_title(str(row["conv"])),
-                preview=str(row.get("body") or ""),
-                ts=float(row.get("ts") or 0),
-                kind="dm" if str(row["conv"]).startswith("dm:") else "group",
-                clock=list_clock(float(row.get("ts") or 0)),
-            )
-            for row in merged
-        ]
+        items = search_items(self.snapshot_data, query, self.known_people(), self._history_hits, self._group_hits)
         self.conversations.set_items(items)
 
     def _compose_menu(self) -> None:
@@ -1987,48 +1470,6 @@ class MainWindow(QMainWindow):
             names = picker.selected()
             return names[:1] or None
         return picker.group_name(), picker.selected()
-
-    def _ask(self, title: str, fields: list[tuple[str, str]]) -> list[str] | None:
-        dialog = QDialog(self)
-        dialog.setWindowTitle(title)
-        dialog.setStyleSheet(stylesheet(self._palette))
-        dialog.setMinimumWidth(380)
-        layout = QVBoxLayout(dialog)
-        layout.setContentsMargins(20, 20, 20, 20)
-        layout.setSpacing(10)
-        heading = QLabel(title)
-        heading.setObjectName("title")
-        layout.addWidget(heading)
-        edits = []
-        for label, placeholder in fields:
-            caption = QLabel(label)
-            caption.setObjectName("secondary")
-            edit = QLineEdit()
-            edit.setPlaceholderText(placeholder)
-            layout.addWidget(caption)
-            layout.addWidget(edit)
-            edits.append(edit)
-        buttons = QHBoxLayout()
-        cancel = QPushButton("取消")
-        ok = QPushButton("确定")
-        ok.setObjectName("primary")
-        cancel.clicked.connect(dialog.reject)
-        ok.clicked.connect(dialog.accept)
-        buttons.addWidget(cancel)
-        buttons.addWidget(ok)
-        layout.addLayout(buttons)
-        dialog.setWindowOpacity(0)
-        fade = QVariantAnimation(dialog)
-        fade.setStartValue(0.0)
-        fade.setEndValue(1.0)
-        fade.setDuration(180)
-        fade.setEasingCurve(QEasingCurve.Type.OutCubic)
-        fade.valueChanged.connect(lambda value: dialog.setWindowOpacity(float(value)))
-        dialog.show()
-        fade.start()
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return None
-        return [edit.text() for edit in edits]
 
     def show_fingerprint(self) -> None:
         if self.current_conv and self.current_conv.startswith("dm:"):
@@ -2074,16 +1515,27 @@ class MainWindow(QMainWindow):
         self.show_toast("指纹已复制")
 
     def on_action_result(self, action: str, ok: bool, data: object) -> None:
+        if action == "avatar_get":
+            if ok and isinstance(data, tuple) and len(data) == 3:
+                self.portraits.received(*data)
+            return
+        if action in {"profile_set", "privacy_set"}:
+            self.page_settings.finish(action, ok, data)
+            if not ok and self._page_index != 3:
+                self.show_toast(str(data), error=True)
+            return
         if action.startswith("moment_"):
             self.moment_board.finish(action, ok, data)
+        if action == "open_voice" and isinstance(data, dict):
+            self.voice_player.accept(data)
+            return
         if not ok:
             if action == "materialize_video":
-                self._opening_video = False
+                self.viewer.opening_video = False
             self.show_toast(str(data), error=True)
             return
         if action == "materialize_video" and isinstance(data, dict):
-            self._opening_video = False
-            self._show_video(
+            self.viewer.show_video(
                 str(data.get("path") or ""),
                 str(data.get("title") or "视频"),
                 file_id=str(data.get("file_id") or ""),
@@ -2094,11 +1546,9 @@ class MainWindow(QMainWindow):
             return
         if action in {"send_file", "send_voice"} and isinstance(data, dict):
             local_id = str(data.get("local_id") or "")
-            if action == "send_voice" and local_id and local_id == self._voice_token:
+            if action == "send_voice" and local_id and local_id == self.voice_player.token:
                 self._stop_voice_playback()
             self._bind_sent_attachment(local_id, data.get("attachment"))
-        if action == "open_voice" and isinstance(data, dict):
-            self._play_voice_result(data)
         if action == "open_chat":
             self._show_page(0)
             self.open_conversation(f"dm:{data}")
@@ -2113,13 +1563,9 @@ class MainWindow(QMainWindow):
         elif action == "open_image" and isinstance(data, dict):
             raw = data.get("data")
             if isinstance(raw, (bytes, bytearray)) and raw:
-                self._show_image_bytes(bytes(raw), str(data.get("title") or "图片"))
+                self.viewer.show_image(bytes(raw), str(data.get("title") or "图片"))
             else:
                 self.show_toast("图片还在加密缓存里，暂时打不开", error=True)
-        elif action == "search_users" and isinstance(data, dict):
-            self._friend_results = list(data.get("users") or [])
-            if self.page_contacts.isVisible():
-                self._fill_people()
         elif action == "create_group":
             self._show_page(0)
             self.open_conversation(f"group:{data}")
@@ -2128,8 +1574,13 @@ class MainWindow(QMainWindow):
         elif action == "users" and isinstance(data, dict):
             self.directory = [str(name) for name in data.get("users") or []]
             self.rebuild_contacts()
-        elif action == "search_groups" and isinstance(data, dict):
-            self._group_hits = list(data.get("groups") or [])
+        elif action in {"search_users", "search_groups"} and isinstance(data, dict):
+            if "query" in data and data["query"] != self.search.text().strip():
+                return
+            if action == "search_users":
+                self._friend_results = list(data.get("users") or [])
+            else:
+                self._group_hits = list(data.get("groups") or [])
             if self.page_contacts.isVisible():
                 self._fill_people()
             elif self._search_mode:
@@ -2140,6 +1591,9 @@ class MainWindow(QMainWindow):
     def on_connection(self, connected: bool, text: str) -> None:
         was_connected = self._connected
         self._connected = connected
+        self.portraits.set_online(connected)
+        if not connected and self._page_index == 2:
+            self.moment_board.set_loading(True)
         self.rail_avatar.online = connected
         self.rail_avatar.update()
         if connected:
@@ -2370,7 +1824,8 @@ class MainWindow(QMainWindow):
             self.emoji_panel.hide()
             return
         point = self.emoji_button.mapTo(self.chat, QPoint(0, -self.emoji_panel.height() - 8))
-        self.emoji_panel.move(max(8, point.x()), max(8, point.y()))
+        x = min(point.x(), self.chat.width() - self.emoji_panel.width() - 8)
+        self.emoji_panel.move(max(8, x), max(8, point.y()))
         self.emoji_panel.show()
         self.emoji_panel.raise_()
 
@@ -2380,13 +1835,10 @@ class MainWindow(QMainWindow):
         self._refresh_send()
 
     def _attach(self) -> None:
-        path, _selected = QFileDialog.getOpenFileName(
-            self,
-            "选择附件",
-            "",
-            "所有文件 (*.*);;图片 (*.png *.jpg *.jpeg *.gif *.webp *.bmp);;视频 (*.mp4 *.mov *.mkv *.webm *.avi)",
-        )
-        if path:
+        conv = self.current_conv
+        self.emoji_panel.hide()
+        path = choose_attachment(self, self._palette)
+        if path and self.current_conv == conv:
             self._stage_path(path)
 
     def _on_files_dropped(self, paths: object) -> None:
@@ -2397,23 +1849,26 @@ class MainWindow(QMainWindow):
             self._stage_path(chosen[0])
 
     def _stage_path(self, path: str) -> None:
-        file_path = Path(path)
-        if not file_path.is_file():
-            self.show_toast("找不到这个文件", error=True)
+        if not self.current_conv or not self.current_conv.startswith(("dm:", "group:")):
+            self.show_toast("先选择一个聊天")
             return
-        size = file_path.stat().st_size
+        if self._voice_active:
+            self.show_toast("请先结束录音")
+            return
+        file_path = Path(path)
+        try:
+            if not file_path.is_file():
+                self.show_toast("找不到这个文件", error=True)
+                return
+            size = file_path.stat().st_size
+        except OSError:
+            self.show_toast("无法读取这个文件", error=True)
+            return
         if size > MAX_FILE_BYTES:
             self.show_toast("文件超过 8GiB，发送前已拒绝", error=True)
             return
         mime = guess_mime(file_path.name)
         kind = media_kind(mime)
-        pixmap = None
-        if kind == "image" and not self.messages.private_media:
-            reader = QImageReader(str(file_path))
-            reader.setAutoTransform(True)
-            image = reader.read()
-            if not image.isNull():
-                pixmap = QPixmap.fromImage(image)
         self._staged = {
             "conv": self.current_conv,
             "path": str(file_path),
@@ -2422,20 +1877,25 @@ class MainWindow(QMainWindow):
             "mime": mime,
             "media": kind,
         }
+        self.emoji_panel.hide()
+        self.composer_bar.hide()
+        conv = self.current_conv
+        group = conv.startswith("group:")
+        recipient = self.conv_title(conv) if group else self._dm_peer(conv)
         self.file_preview.show_file(
-            file_path.name,
-            format_size(size),
-            pixmap,
-            kind,
-            reduce_motion=self._reduce_motion,
-            accent=self._palette.accent,
-            ink=self._palette.accent_text,
+            file_path, format_size(size), kind, recipient,
+            group=group, private=self.messages.private_media,
         )
         self._refresh_send()
 
     def _clear_staged(self) -> None:
+        if self._staged is None:
+            return
         self._staged = None
-        self.file_preview.dismiss(self._reduce_motion)
+        self.emoji_panel.hide()
+        self.file_preview.dismiss()
+        self.composer_bar.setVisible(bool(self.current_conv and self.current_conv.startswith(("dm:", "group:"))))
+        self.composer.setFocus()
         self._refresh_send()
 
     def _paste_image(self) -> bool:
@@ -2478,10 +1938,10 @@ class MainWindow(QMainWindow):
                 self.reply_bar.quote,
                 caption or str(staged["name"]),
             )
-            self.reply_bar.clear_reply()
         if len(caption.encode("utf-8")) > 2000:
             self.show_toast("附件说明过长", error=True)
             return
+        self.reply_bar.clear_reply()
         self.composer.clear()
         self.emoji_panel.hide()
         local_id = uuid.uuid4().hex
@@ -2563,93 +2023,13 @@ class MainWindow(QMainWindow):
         return chosen["level"] or None
 
     def _open_attachment(self, item: ChatItem) -> None:
-        attachment = item.attachment or {}
-        kind = str(attachment.get("media") or "file")
-        if kind == "voice":
-            self._toggle_voice(item)
-            return
-        if kind == "image" and (attachment.get("id") or attachment.get("data")):
-            raw = attachment.get("data")
-            title = str(attachment.get("name") or "图片")
-            if isinstance(raw, (bytes, bytearray)) and raw:
-                self._show_image_bytes(bytes(raw), title)
-                return
-            file_id = str(attachment.get("id") or "")
-            if not file_id:
-                self.show_toast("图片不在本机", error=True)
-                return
-            self.worker.submit("open_image", id=file_id, title=title)
-            self.show_toast("正在从加密缓存打开")
-            return
-        if attachment.get("encrypted"):
-            file_id = str(attachment.get("file_id") or "")
-            if item.state == "sending" or not file_id:
-                self.show_toast("视频还在接收")
-                return
-            if self._opening_video:
-                return
-            self._opening_video = True
-            self.worker.submit(
-                "materialize_video",
-                file_id=file_id,
-                title=str(attachment.get("name") or "视频"),
-            )
-            self.show_toast("正在从加密缓存打开")
-            return
-        path = str(attachment.get("path") or "")
-        if not path or not Path(path).is_file():
-            self.show_toast("文件不在本机", error=True)
-            return
-        kind = str(attachment.get("media") or "file")
-        if kind == "image":
-            self._show_image(path, str(attachment.get("name") or "图片"))
-        elif kind == "video":
-            self._show_video(path, str(attachment.get("name") or "视频"))
-        else:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+        self.viewer.open(item)
 
     def _save_attachment_item(self, item: ChatItem) -> None:
-        attachment = item.attachment or {}
-        if not attachment.get("can_save"):
-            self.show_toast("这个聊天是私密的，不能把图片或视频另存成明文", error=True)
-            return
-        name = str(attachment.get("name") or "媒体")
-        dest, _selected = QFileDialog.getSaveFileName(self, "另存为", name)
-        if not dest:
-            return
-        self.worker.submit(
-            "save_attachment",
-            conv=self.current_conv or "",
-            body=item.raw,
-            dest=dest,
-            id=str(attachment.get("id") or attachment.get("file_id") or ""),
-            mime=str(attachment.get("mime") or ""),
-        )
+        self.viewer.save(item, self.current_conv or "")
 
     def _download_attachment(self, item: ChatItem) -> None:
-        attachment = item.attachment or {}
-        self._save_encrypted_copy(
-            str(attachment.get("file_id") or ""),
-            str(attachment.get("name") or "视频"),
-            ready=bool(attachment.get("encrypted")) and item.state != "sending",
-        )
-
-    def _save_encrypted_copy(self, file_id: str, name: str, *, ready: bool = True) -> None:
-        if not ready or not file_id:
-            self.show_toast("这支视频没有加密缓存", error=True)
-            return
-        stem = Path(name).stem or "视频"
-        dest, _selected = QFileDialog.getSaveFileName(
-            self,
-            "下载加密副本",
-            f"{stem}.evideo",
-            "加密视频 (*.evideo)",
-        )
-        if not dest:
-            return
-        if not dest.endswith(".evideo"):
-            dest = dest + ".evideo"
-        self.worker.submit("export_video", file_id=file_id, dest=dest)
+        self.viewer.download(item)
 
     def _bind_sent_attachment(self, local_id: str, attachment: object) -> None:
         if not local_id or not isinstance(attachment, dict):
@@ -2662,114 +2042,6 @@ class MainWindow(QMainWindow):
         row = self._row_of(bubble.item)
         if row >= 0:
             self.messages.notify_row(row)
-
-    def _show_image_bytes(self, raw: bytes, title: str) -> None:
-        dialog = QDialog(self)
-        dialog.setWindowTitle(title)
-        dialog.resize(720, 540)
-        layout = QVBoxLayout(dialog)
-        label = QLabel()
-        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        pixmap = QPixmap()
-        pixmap.loadFromData(raw)
-        if not pixmap.isNull():
-            screen = self.screen()
-            limit = 960
-            if screen is not None:
-                limit = int(screen.availableGeometry().width() * 0.7)
-            label.setPixmap(
-                pixmap.scaled(
-                    limit,
-                    int(limit * 0.75),
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-            )
-        layout.addWidget(label)
-        dialog.exec()
-
-    def _show_image(self, path: str, title: str) -> None:
-        dialog = QDialog(self)
-        dialog.setWindowTitle(title)
-        dialog.resize(720, 540)
-        layout = QVBoxLayout(dialog)
-        label = QLabel()
-        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        pixmap = QPixmap(path)
-        if not pixmap.isNull():
-            screen = self.screen()
-            limit = 960
-            if screen is not None:
-                limit = int(screen.availableGeometry().width() * 0.7)
-            label.setPixmap(
-                pixmap.scaled(
-                    limit,
-                    int(limit * 0.75),
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-            )
-        layout.addWidget(label)
-        dialog.exec()
-
-    def _show_video(self, path: str, title: str, file_id: str = "") -> None:
-        try:
-            from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
-            from PySide6.QtMultimediaWidgets import QVideoWidget
-        except Exception:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
-            return
-        dialog = QDialog(self)
-        dialog.setWindowTitle(title)
-        dialog.resize(960, 540)
-        layout = QVBoxLayout(dialog)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-        screen = QVideoWidget(dialog)
-        screen.setStyleSheet("background:#111111;")
-        screen.setMinimumSize(640, 360)
-        layout.addWidget(screen, 1)
-        if file_id:
-            bar = QWidget(dialog)
-            bar.setObjectName("composer")
-            bar_layout = QHBoxLayout(bar)
-            bar_layout.setContentsMargins(12, 8, 12, 8)
-            note = QLabel("本机缓存已加密。关闭播放器后，临时明文会删掉。")
-            note.setObjectName("caption")
-            save = QPushButton("下载加密副本")
-            save.setObjectName("saveEncrypted")
-            save.clicked.connect(lambda: self._save_encrypted_copy(file_id, title))
-            bar_layout.addWidget(note, 1)
-            bar_layout.addWidget(save)
-            layout.addWidget(bar)
-        player = QMediaPlayer(dialog)
-        audio = QAudioOutput(dialog)
-        player.setAudioOutput(audio)
-        player.setVideoOutput(screen)
-
-        def on_error(_code, text: str) -> None:
-            player.stop()
-            dialog.close()
-            if file_id:
-                if text:
-                    self.show_toast(text, error=True)
-                return
-            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
-            if text:
-                self.show_toast(text, error=True)
-
-        player.errorOccurred.connect(on_error)
-        player.setSource(QUrl.fromLocalFile(path))
-        player.play()
-        play_path = Path(path)
-
-        def finish(_code: int = 0) -> None:
-            player.stop()
-            if file_id and play_path.parent.name == "play":
-                play_path.unlink(missing_ok=True)
-
-        dialog.finished.connect(finish)
-        dialog.exec()
 
     def _find_file_item(self, local_id: str, attachment: dict[str, Any]) -> ChatItem | None:
         bubble = self.bubbles.get(local_id)
@@ -2957,7 +2229,7 @@ class MainWindow(QMainWindow):
         if item.local_id and item.local_id in self.bubbles:
             del self.bubbles[item.local_id]
         kept = [current for current in self.messages.items() if current is not item and current.kind != "typing"]
-        kept = [current for index, current in enumerate(kept) if not (current.kind == "date" and (index + 1 == len(kept) or kept[index + 1].kind == "date"))]
+        kept = drop_orphan_dates(kept)
         finalize_groups(kept, is_group=self.current_conv.startswith("group:"))
         self.messages.set_messages(kept)
 
@@ -2994,6 +2266,7 @@ class MainWindow(QMainWindow):
             self.sidebar.setVisible(True)
             self.chat.setVisible(True)
             self.back_button.setVisible(False)
+        self._place_call_overlay()
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -3001,141 +2274,18 @@ class MainWindow(QMainWindow):
         self.empty_state.setVisible(self.current_conv is None)
         self.messages.setVisible(self.current_conv is not None)
 
-    def _toggle_voice(self, item: ChatItem) -> None:
-        attachment = item.attachment if isinstance(item.attachment, dict) else {}
-        if self._voice_token == item.key:
-            self._stop_voice_playback()
-            return
-        pcm = attachment.get("pcm")
-        if isinstance(pcm, (bytes, bytearray)) and pcm:
-            self._stop_voice_playback()
-            self._play_pcm(item, bytes(pcm), int(attachment.get("rate") or 16000))
-            return
-        if item.state == "sending":
-            self.show_toast("语音还在接收")
-            return
-        file_id = str(attachment.get("file_id") or attachment.get("id") or "")
-        if not file_id:
-            self.show_toast("语音不在本机", error=True)
-            return
-        self._stop_voice_playback()
-        self._voice_token = item.key
-        attachment["playing"] = True
-        self.messages.viewport().update()
-        self.worker.submit("open_voice", id=file_id, token=item.key)
-
-    def _play_voice_result(self, data: dict) -> None:
-        token = str(data.get("token") or "")
-        if token != self._voice_token:
-            return
-        item = self._item_by_key(token)
-        pcm = data.get("pcm")
-        if item is None or not isinstance(pcm, (bytes, bytearray)) or not pcm:
-            self._stop_voice_playback()
-            self.show_toast("语音解不开", error=True)
-            return
-        rate = int(data.get("rate") or 16000)
-        self._play_pcm(item, bytes(pcm), rate)
-
-    def _item_by_key(self, key: str) -> ChatItem | None:
-        for item in self.messages.items():
-            if item.key == key:
-                return item
-        return None
-
-    def _play_pcm(self, item: ChatItem, pcm: bytes, rate: int) -> None:
-        self._stop_voice_playback()
-        try:
-            from PySide6.QtCore import QBuffer, QIODevice
-            from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QMediaDevices, QtAudio
-        except Exception:
-            self.show_toast("这台电脑暂时放不了语音", error=True)
-            return
-        if not QMediaDevices.audioOutputs():
-            self.show_toast("没有找到扬声器", error=True)
-            return
-        fmt = QAudioFormat()
-        fmt.setSampleRate(rate)
-        fmt.setChannelCount(1)
-        fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
-        device = QMediaDevices.defaultAudioOutput()
-        if not device.isFormatSupported(fmt):
-            self.show_toast("这台电脑暂时放不了语音", error=True)
-            return
-        buffer = QBuffer(self)
-        buffer.setData(pcm)
-        if not buffer.open(QIODevice.OpenModeFlag.ReadOnly):
-            self.show_toast("语音解不开", error=True)
-            return
-        sink = QAudioSink(device, fmt, self)
-        sink.start(buffer)
-        if sink.error() != QtAudio.Error.NoError:
-            sink.stop()
-            self.show_toast("语音播放失败", error=True)
-            return
-        attachment = item.attachment if isinstance(item.attachment, dict) else {}
-        attachment["playing"] = True
-        attachment["play_ratio"] = 0.0
-        self._voice_sink = sink
-        self._voice_buffer = buffer
-        self._voice_token = item.key
-        self._voice_ms = max(1, duration_ms(pcm, rate))
-        self._voice_started = time.monotonic()
-        self._play_timer.start()
-        self.messages.viewport().update()
-
-    def _poll_playback(self) -> None:
-        sink = self._voice_sink
-        if sink is None:
-            self._play_timer.stop()
-            return
-        try:
-            from PySide6.QtMultimedia import QtAudio
-
-            state = sink.state()
-            idle = state == QtAudio.State.IdleState
-            failed = sink.error() != QtAudio.Error.NoError
-            heard = int(sink.processedUSecs())
-        except Exception:
-            self._stop_voice_playback()
-            return
-        ratio = min(1.0, (heard / 1000) / max(1, self._voice_ms))
-        self._set_voice_ratio(ratio)
-        if failed or (idle and heard > 50_000) or (idle and heard == 0 and time.monotonic() - self._voice_started > 1.2):
-            if failed or (idle and heard == 0):
-                self.show_toast("这台电脑暂时放不了语音", error=True)
-            self._stop_voice_playback()
-
-    def _set_voice_ratio(self, ratio: float) -> None:
-        item = self._item_by_key(self._voice_token)
-        if item is None or not isinstance(item.attachment, dict):
-            return
-        item.attachment["play_ratio"] = ratio
-        item.attachment["playing"] = True
-        self.messages.viewport().update()
-
     def _stop_voice_playback(self) -> None:
-        self._play_timer.stop()
-        sink = self._voice_sink
-        self._voice_sink = None
-        buffer = self._voice_buffer
-        self._voice_buffer = None
-        if sink is not None:
-            sink.stop()
-        if buffer is not None:
-            buffer.close()
-        token = self._voice_token
-        self._voice_token = ""
-        for item in self.messages.items():
-            attachment = item.attachment
-            if not isinstance(attachment, dict) or attachment.get("media") != "voice":
-                continue
-            if item.key == token or attachment.get("playing") or attachment.get("play_ratio"):
-                attachment["playing"] = False
-                attachment["play_ratio"] = 0.0
-        self.messages.viewport().update()
+        self.voice_player.stop()
 
     def keyPressEvent(self, event) -> None:
+        if (event.key() == Qt.Key.Key_Escape and self._staged
+                and self.file_preview.isVisible() and not self.composer.preedit_text()):
+            if self.emoji_panel.isVisible():
+                self.emoji_panel.hide()
+            else:
+                self._clear_staged()
+            event.accept()
+            return
         if event.key() == Qt.Key.Key_Escape and self._voice_active:
             self._cancel_voice()
             return
@@ -3232,7 +2382,7 @@ class MainWindow(QMainWindow):
             self.append_message("系统", body, time.time(), mine=False, kind="chat")
         if conv and conv != self.current_conv and conv not in self._mutes:
             self.unread[conv] = self.unread.get(conv, 0) + 1
-            self.worker.submit("mark_read", unread=self.unread)
+            self.worker.submit("mark_read", unread=dict(self.unread))
             self.rebuild_conversations()
 
     def busy_for_update(self) -> bool:
@@ -3240,6 +2390,7 @@ class MainWindow(QMainWindow):
                 or bool(self._sending_ids or self._receiving_ids))
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self.portraits.clear()
         self._cancel_voice()
         self._stop_voice_playback()
         if self._call_phase not in {"", "idle"}:

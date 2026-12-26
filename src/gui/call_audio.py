@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable
 
 from PySide6.QtCore import QObject, QTimer
 
 from src.call import FRAME_BYTES, SAMPLE_RATE
+from src.gui.audio_devices import Microphone, speaker
 
 
 class CallCapture(QObject):
@@ -14,69 +16,28 @@ class CallCapture(QObject):
 
     def __init__(self) -> None:
         super().__init__()
-        self._source = None
-        self._io = None
+        self._mic = Microphone(self, self._accept)
         self._buf = bytearray()
         self._on_frame: Callable[[bytes], None] | None = None
 
     def start(self, on_frame: Callable[[bytes], None]) -> str | None:
         self.stop()
-        self._on_frame = on_frame
-        try:
-            from PySide6.QtMultimedia import QAudioFormat, QAudioSource, QMediaDevices, QtAudio
-        except Exception:
-            return "这台电脑还不能录音"
-        if not QMediaDevices.audioInputs():
-            return "没有找到麦克风"
-        device = QMediaDevices.defaultAudioInput()
-        fmt = QAudioFormat()
-        fmt.setSampleRate(SAMPLE_RATE)
-        fmt.setChannelCount(1)
-        fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
-        if not device.isFormatSupported(fmt):
-            return "麦克风不支持通话所需的格式"
-        source = QAudioSource(device, fmt)
-        io = source.start()
-        if io is None or source.error() != QtAudio.Error.NoError:
-            source.stop()
-            return "麦克风打不开"
-        self._source = source
-        self._io = io
-        self._buf = bytearray()
-        io.readyRead.connect(self._pull)
-        return None
+        error = self._mic.start(SAMPLE_RATE)
+        if not error:
+            self._on_frame = on_frame
+        return error
 
-    def _pull(self) -> None:
-        io = self._io
-        if io is None:
-            return
-        chunk = io.readAll()
-        raw = bytes(chunk.data()) if hasattr(chunk, "data") else bytes(chunk)
-        if not raw:
-            return
-        self._buf.extend(raw)
-        if len(self._buf) % 2:
-            self._buf = self._buf[:-1]
-        callback = self._on_frame
-        while len(self._buf) >= FRAME_BYTES and callback is not None:
+    def _accept(self, samples: bytes) -> None:
+        self._buf.extend(samples)
+        while len(self._buf) >= FRAME_BYTES and self._on_frame is not None:
             frame = bytes(self._buf[:FRAME_BYTES])
             del self._buf[:FRAME_BYTES]
-            callback(frame)
+            self._on_frame(frame)
 
     def stop(self) -> None:
-        io = self._io
-        self._io = None
+        self._mic.stop()
         self._on_frame = None
-        source = self._source
-        self._source = None
-        self._buf = bytearray()
-        if source is not None:
-            source.stop()
-        if io is not None:
-            try:
-                io.readyRead.disconnect(self._pull)
-            except Exception:
-                pass
+        self._buf.clear()
 
 
 class CallPlayback(QObject):
@@ -86,7 +47,7 @@ class CallPlayback(QObject):
         super().__init__()
         self._sink = None
         self._io = None
-        self._pending: list[bytes] = []
+        self._pending: deque[bytes] = deque()
         self._started = False
         self._timer = QTimer(self)
         self._timer.setInterval(20)
@@ -94,28 +55,18 @@ class CallPlayback(QObject):
 
     def start(self) -> str | None:
         self.stop()
-        try:
-            from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QMediaDevices, QtAudio
-        except Exception:
+        sink = speaker(self, SAMPLE_RATE)
+        if sink is None:
             return "没有找到扬声器"
-        if not QMediaDevices.audioOutputs():
-            return "没有找到扬声器"
-        fmt = QAudioFormat()
-        fmt.setSampleRate(SAMPLE_RATE)
-        fmt.setChannelCount(1)
-        fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
-        device = QMediaDevices.defaultAudioOutput()
-        if not device.isFormatSupported(fmt):
-            return "没有找到扬声器"
-        sink = QAudioSink(device, fmt, self)
+        from PySide6.QtMultimedia import QtAudio
+
         io = sink.start()
         if io is None or sink.error() != QtAudio.Error.NoError:
             sink.stop()
+            sink.deleteLater()
             return "没有找到扬声器"
         self._sink = sink
         self._io = io
-        self._pending = []
-        self._started = False
         self._timer.start()
         return None
 
@@ -141,7 +92,7 @@ class CallPlayback(QObject):
             if written <= 0:
                 return
             if written >= len(frame):
-                self._pending.pop(0)
+                self._pending.popleft()
                 continue
             self._pending[0] = frame[written:]
             return
@@ -151,7 +102,8 @@ class CallPlayback(QObject):
         sink = self._sink
         self._sink = None
         self._io = None
-        self._pending = []
+        self._pending.clear()
         self._started = False
         if sink is not None:
             sink.stop()
+            sink.deleteLater()

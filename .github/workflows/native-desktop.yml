@@ -5,6 +5,8 @@ on:
     paths:
       - ".github/workflows/native-desktop.yml"
       - "desktop/**"
+      - "deploy/package_server.py"
+      - "scripts/check_architecture.py"
       - "requirements.txt"
       - "src/**"
       - "tests/**"
@@ -36,6 +38,8 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.13"
+      - name: Check module and packaging boundaries
+        run: python scripts/check_architecture.py
       - name: Build the same cryptography version for Intel Macs
         if: matrix.arch == 'x86_64'
         env:

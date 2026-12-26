@@ -13,31 +13,29 @@ import mimetypes
 import os
 import re
 import shutil
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
-from typing import Any
+from tempfile import NamedTemporaryFile
+from typing import Any, BinaryIO
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from src.pio import read_at
+from src.shared.frames import (
+    FILE_LIMIT_LABEL, FILE_PLAIN_CHUNK, GCM_TAG_LEN, MAX_FILE_BYTES,
+    AttachmentError, cipher_len, expected_chunks, plaintext_len,
+)
 from src.voice import format_duration, read_voice
 
-MAX_FILE_BYTES = 8 * 1024 * 1024 * 1024
-FILE_PLAIN_CHUNK = 8 * 1024 * 1024
-FILE_LIMIT_LABEL = "8GiB"
 FILE_KEY_LEN = 32
 FILE_ID_LEN = 16
 NONCE_PREFIX_LEN = 8
-GCM_TAG_LEN = 16
 MAX_NAME_LEN = 120
 _MIME_RE = re.compile(r"^[\w.+-]+/[\w.+-]+$")
-
-
-class AttachmentError(Exception):
-    def __init__(self, message: str) -> None:
-        super().__init__(message)
-        self.message = message
 
 
 @dataclass
@@ -56,28 +54,6 @@ class FileMeta:
 class SealedFile:
     meta: FileMeta
     chunks: list[bytes]
-
-
-def expected_chunks(size: int) -> int:
-    if isinstance(size, bool) or not isinstance(size, int):
-        raise AttachmentError("文件大小无效")
-    if size < 0 or size > MAX_FILE_BYTES:
-        raise AttachmentError(f"文件超过 {FILE_LIMIT_LABEL}")
-    if size == 0:
-        return 1
-    return (size + FILE_PLAIN_CHUNK - 1) // FILE_PLAIN_CHUNK
-
-
-def plaintext_len(size: int, chunks: int, index: int) -> int:
-    if index < 0 or index >= chunks:
-        raise AttachmentError("分片序号无效")
-    if index < chunks - 1:
-        return FILE_PLAIN_CHUNK
-    return size - FILE_PLAIN_CHUNK * (chunks - 1)
-
-
-def cipher_len(size: int, chunks: int, index: int) -> int:
-    return plaintext_len(size, chunks, index) + GCM_TAG_LEN
 
 
 def new_file_meta(size: int, name: str, mime: str | None = None) -> FileMeta:
@@ -148,115 +124,131 @@ def hash_file(path: Path) -> bytes:
     return digest.digest()
 
 
+def _seal(
+    source: BinaryIO, meta: FileMeta, store: Callable[[int, bytes], None],
+    on_plain: Callable[[int], None] | None = None,
+) -> None:
+    """Use the same per-chunk encoding for disk, memory and cached media."""
+    digest = hashlib.sha256()
+    total = 0
+    for index in range(meta.chunks):
+        want = plaintext_len(meta.size, meta.chunks, index)
+        piece = source.read(want)
+        if len(piece) != want:
+            raise AttachmentError("文件读取中断")
+        digest.update(piece)
+        total += len(piece)
+        if on_plain is not None:
+            on_plain(total)
+        store(index, encrypt_chunk(meta, index, piece))
+    meta.sha256 = digest.digest()
+
+
 def seal_path(
-    src: Path,
+    src: Path | bytes,
     cipher_root: Path,
     name: str,
     mime: str | None = None,
-    on_plain: Any = None,
+    on_plain: Callable[[int], None] | None = None,
 ) -> FileMeta:
-    """按块从磁盘加密。明文不进内存列表，密文写到 cipher_root/<文件编号>/<序号>。"""
-    if not src.is_file():
+    """把文件或内存中的媒体分块加密到缓存，语音无需先写一份明文。"""
+    if isinstance(src, Path) and not src.is_file():
         raise AttachmentError("文件不存在")
-    size = src.stat().st_size
-    chunks_n = expected_chunks(size)
-    file_id = os.urandom(FILE_ID_LEN)
-    key = os.urandom(FILE_KEY_LEN)
-    prefix = os.urandom(NONCE_PREFIX_LEN)
-    aes = AESGCM(key)
-    folder = cipher_root / file_id.hex()
-    folder.mkdir(parents=True, exist_ok=True)
-    digest = hashlib.sha256()
-    sealed = 0
+    size = len(src) if isinstance(src, bytes) else src.stat().st_size
+    meta = new_file_meta(size, name, mime)
+    folder = cipher_root / meta.file_id.hex()
+    folder.mkdir(parents=True)
+
+    def write_chunk(index: int, ciphertext: bytes) -> None:
+        (folder / str(index)).write_bytes(ciphertext)
+
     try:
-        with src.open("rb") as handle:
-            for index in range(chunks_n):
-                want = plaintext_len(size, chunks_n, index)
-                piece = handle.read(want)
-                if len(piece) != want:
-                    raise AttachmentError("文件读取中断")
-                digest.update(piece)
-                sealed += len(piece)
-                if on_plain is not None:
-                    on_plain(sealed)
-                ciphertext = aes.encrypt(
-                    chunk_nonce(prefix, index),
-                    piece,
-                    chunk_aad(file_id, index, chunks_n),
-                )
-                (folder / str(index)).write_bytes(ciphertext)
+        with (BytesIO(src) if isinstance(src, bytes) else src.open("rb")) as handle:
+            _seal(handle, meta, write_chunk, on_plain)
     except Exception:
         shutil.rmtree(folder, ignore_errors=True)
         raise
-    safe_name = clean_name(name)
-    safe_mime = mime if isinstance(mime, str) and _MIME_RE.fullmatch(mime) else guess_mime(safe_name)
-    return FileMeta(
-        file_id=file_id,
-        key=key,
-        nonce_prefix=prefix,
-        sha256=digest.digest(),
-        size=size,
-        chunks=chunks_n,
-        name=safe_name,
-        mime=safe_mime[:80],
-    )
+    return meta
 
 
-def cache_rel(file_id: bytes) -> str:
-    return f"cache/{file_id.hex()}"
+@contextmanager
+def atomic_output(dest: Path) -> Iterator[BinaryIO]:
+    """Replace the destination only after writing and validating this export."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    output = NamedTemporaryFile(mode="wb", dir=dest.parent, prefix="ecnuchat-", suffix=".part", delete=False)
+    temp = Path(output.name)
+    try:
+        with output as handle:
+            yield handle
+        temp.replace(dest)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def verify_chunks(meta: FileMeta, chunks: Iterable[bytes], dest: BinaryIO | None = None) -> None:
+    """Verify every authenticated chunk and the ordered file digest, optionally writing plaintext."""
+    digest = hashlib.sha256()
+    total = count = 0
+    for index, ciphertext in enumerate(chunks):
+        piece = decrypt_chunk(meta, index, ciphertext)
+        digest.update(piece)
+        total += dest.write(piece) if dest is not None else len(piece)
+        count += 1
+    if count != meta.chunks or total != meta.size or digest.digest() != meta.sha256:
+        raise AttachmentError("摘要不一致")
+
+
+def cached_chunks(meta: FileMeta, cache_dir: Path) -> Iterator[bytes]:
+    for index in range(meta.chunks):
+        yield (cache_dir / str(index)).read_bytes()
 
 
 def materialize_plain(meta: FileMeta, cache_dir: Path, dest: Path) -> None:
-    """把加密缓存解开成临时明文，供播放器读取。摘要不对就删掉临时文件。"""
-    digest = hashlib.sha256()
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    partial = dest.with_name(dest.name + ".part")
-    try:
-        with partial.open("wb") as handle:
-            for index in range(meta.chunks):
-                ciphertext = (cache_dir / str(index)).read_bytes()
-                piece = decrypt_chunk(meta, index, ciphertext)
-                digest.update(piece)
-                handle.write(piece)
-        if digest.digest() != meta.sha256 or partial.stat().st_size != meta.size:
-            raise AttachmentError("摘要不一致")
-        os.chmod(partial, 0o600)
-        partial.replace(dest)
-    except Exception:
-        partial.unlink(missing_ok=True)
-        dest.unlink(missing_ok=True)
-        raise
+    """先验证每块和整份文件的摘要，再替换目标文件。"""
+    with atomic_output(dest) as handle:
+        verify_chunks(meta, cached_chunks(meta, cache_dir), handle)
 
 
 def export_cipher_pack(cache_dir: Path, meta: FileMeta, dest: Path) -> None:
     """另存一份加密副本。文件里没有钥匙，只有分片密文。"""
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    partial = dest.with_name(dest.name + ".part")
+    with atomic_output(dest) as handle:
+        handle.write(b"ECV1")
+        handle.write(meta.file_id)
+        handle.write(meta.chunks.to_bytes(4, "big"))
+        for index, blob in enumerate(cached_chunks(meta, cache_dir)):
+            if len(blob) != cipher_len(meta.size, meta.chunks, index):
+                raise AttachmentError("加密缓存损坏")
+            handle.write(len(blob).to_bytes(8, "big"))
+            handle.write(blob)
+
+
+def discard_playback_file(path: str, file_id: str) -> bool:
+    """Clean up only the app's transient preview, never the user's source video."""
+    target = Path(path)
+    if (not re.fullmatch(r"[0-9a-f]{32}", file_id)
+            or not re.fullmatch(rf"{file_id}-[0-9a-f]{{32}}\.mp4", target.name)
+            or target.parent.name != "play" or not target.parent.parent.name.endswith(".attachments")
+            or target.parent.is_symlink() or target.parent.parent.is_symlink()):
+        return False
     try:
-        with partial.open("wb") as handle:
-            handle.write(b"ECV1")
-            handle.write(meta.file_id)
-            handle.write(meta.chunks.to_bytes(4, "big"))
-            for index in range(meta.chunks):
-                blob = (cache_dir / str(index)).read_bytes()
-                if len(blob) != cipher_len(meta.size, meta.chunks, index):
-                    raise AttachmentError("加密缓存损坏")
-                handle.write(len(blob).to_bytes(8, "big"))
-                handle.write(blob)
-        os.chmod(partial, 0o600)
-        partial.replace(dest)
-    except Exception:
-        partial.unlink(missing_ok=True)
-        raise
+        target.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
 
 
 def clear_playback_files(db_path: str | Path) -> None:
     play = attachment_root(db_path) / "play"
-    if not play.is_dir():
+    if not play.is_dir() or play.is_symlink() or play.parent.is_symlink():
         return
+    owned = re.compile(r"(?:[0-9a-f]{32}(?:-[0-9a-f]{32})?\.mp4(?:\.part)?|ecnuchat-[\w-]+\.part)")
     for child in play.iterdir():
-        if child.is_file():
-            child.unlink(missing_ok=True)
+        if child.is_file() and owned.fullmatch(child.name):
+            try:
+                child.unlink(missing_ok=True)
+            except PermissionError:
+                # On Windows an active video can still be open during reconnect.
+                continue
 
 
 def place_local_copy(src: Path, dest: Path) -> None:
@@ -342,46 +334,17 @@ def _b64d(data: object, length: int, label: str) -> bytes:
 def seal_bytes(data: bytes, name: str, mime: str | None = None) -> SealedFile:
     if not isinstance(data, (bytes, bytearray)):
         raise AttachmentError("文件内容无效")
-    raw = bytes(data)
-    chunks_n = expected_chunks(len(raw))
-    file_id = os.urandom(FILE_ID_LEN)
-    key = os.urandom(FILE_KEY_LEN)
-    prefix = os.urandom(NONCE_PREFIX_LEN)
-    aes = AESGCM(key)
+    meta = new_file_meta(len(data), name, mime)
     chunks: list[bytes] = []
-    for index in range(chunks_n):
-        start = index * FILE_PLAIN_CHUNK
-        piece = raw[start : start + plaintext_len(len(raw), chunks_n, index)]
-        chunks.append(
-            aes.encrypt(
-                chunk_nonce(prefix, index),
-                piece,
-                chunk_aad(file_id, index, chunks_n),
-            )
-        )
-    safe_name = clean_name(name)
-    safe_mime = mime if isinstance(mime, str) and _MIME_RE.fullmatch(mime) else guess_mime(safe_name)
-    meta = FileMeta(
-        file_id=file_id,
-        key=key,
-        nonce_prefix=prefix,
-        sha256=hashlib.sha256(raw).digest(),
-        size=len(raw),
-        chunks=chunks_n,
-        name=safe_name,
-        mime=safe_mime[:80],
-    )
+    with BytesIO(data) as source:
+        _seal(source, meta, lambda _index, chunk: chunks.append(chunk))
     return SealedFile(meta=meta, chunks=chunks)
 
 
-def open_bytes(meta: FileMeta, chunks: list[bytes]) -> bytes:
-    if len(chunks) != meta.chunks:
-        raise AttachmentError("GCM 失败")
-    parts = [decrypt_chunk(meta, index, ciphertext) for index, ciphertext in enumerate(chunks)]
-    plain = b"".join(parts)
-    if len(plain) != meta.size or hashlib.sha256(plain).digest() != meta.sha256:
-        raise AttachmentError("摘要不一致")
-    return plain
+def open_bytes(meta: FileMeta, chunks: Iterable[bytes]) -> bytes:
+    with BytesIO() as output:
+        verify_chunks(meta, chunks, output)
+        return output.getvalue()
 
 
 def meta_to_dict(meta: FileMeta) -> dict:
@@ -548,53 +511,28 @@ def attachment_view(db_path: str | Path, body: str) -> dict | None:
         return None
     kind = media_kind(record["mime"])
     voice = record.get("voice")
-    if record.get("id"):
-        view = {
-            "name": record["name"],
-            "mime": record["mime"],
-            "size": record["size"],
-            "sha256": record["sha256"],
-            "id": record["id"],
-            "saved": record["saved"],
-            "path": "",
-            "rel": "",
-            "media": kind,
-            "caption": record["caption"],
-            "encrypted": kind in {"image", "video"},
-            "file_id": record["id"] if kind == "video" else "",
-        }
-        return _with_voice(view, voice)
-    try:
-        path = resolve_rel(db_path, record["path"])
-    except AttachmentError:
-        return None
-    encrypted = record.get("store") == "cipher"
-    file_id = Path(record["path"]).name if encrypted else ""
     view = {
         "name": record["name"],
         "mime": record["mime"],
         "size": record["size"],
         "sha256": record["sha256"],
-        "path": str(path),
-        "rel": record["path"],
-        "media": kind,
         "caption": record["caption"],
-        "encrypted": encrypted,
-        "file_id": file_id,
-        "id": "",
-        "saved": True,
+        "media": kind,
     }
-    return _with_voice(view, voice)
-
-
-def _with_voice(view: dict, voice: dict | None) -> dict:
-    if not voice:
-        return view
-    view["media"] = "voice"
-    view["encrypted"] = True
-    view["file_id"] = str(view.get("id") or view.get("file_id") or "")
-    view["duration_ms"] = voice["ms"]
-    view["peaks"] = list(voice["peaks"])
+    if record.get("id"):
+        view.update(id=record["id"], saved=record["saved"], path="", rel="",
+                    encrypted=kind in {"image", "video"}, file_id=record["id"] if kind == "video" else "")
+    else:
+        try:
+            path = resolve_rel(db_path, record["path"])
+        except AttachmentError:
+            return None
+        encrypted = record.get("store") == "cipher"
+        view.update(path=str(path), rel=record["path"], encrypted=encrypted, saved=True, id="",
+                    file_id=Path(record["path"]).name if encrypted else "")
+    if voice:
+        view.update(media="voice", encrypted=True, file_id=view["id"] or view["file_id"],
+                    duration_ms=voice["ms"], peaks=list(voice["peaks"]))
     return view
 
 
@@ -606,13 +544,11 @@ def display_text(body: str, db_path: str | Path | None = None) -> str:
     record = parse_history_body(body)
     if record is None:
         return body
+    caption = record["caption"].strip()
+    prefix = f"{caption}\n" if caption else ""
     voice = record.get("voice")
     if voice:
-        line = f"[语音] {format_duration(voice['ms'])} · 加密缓存"
-        caption = record["caption"].strip()
-        if caption:
-            return f"{caption}\n{line}"
-        return line
+        return f"{prefix}[语音] {format_duration(voice['ms'])} · 加密缓存"
     shown = ""
     if record.get("id"):
         cache = " · 加密缓存"
@@ -627,10 +563,7 @@ def display_text(body: str, db_path: str | Path | None = None) -> str:
     line = f"[{_label(record['mime'])}] {record['name']}（{format_size(record['size'])}）{cache}"
     if shown:
         line += f" {shown}"
-    caption = record["caption"].strip()
-    if caption:
-        return f"{caption}\n{line}"
-    return line
+    return prefix + line
 
 
 def preview_text(body: str) -> str:
@@ -640,12 +573,7 @@ def preview_text(body: str) -> str:
     voice = record.get("voice")
     if voice:
         base = f"语音 {format_duration(voice['ms'])}"
-        caption = " ".join(record["caption"].split())
-        if caption:
-            return f"{caption} {base}"
-        return base
-    base = f"[{_label(record['mime'])}] {record['name']}"
+    else:
+        base = f"[{_label(record['mime'])}] {record['name']}"
     caption = " ".join(record["caption"].split())
-    if caption:
-        return f"{caption} {base}"
-    return base
+    return f"{caption} {base}" if caption else base

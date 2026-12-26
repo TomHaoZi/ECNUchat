@@ -4,7 +4,7 @@
 
 ![原生聊天窗口，使用虚构会话演示布局](docs/native/chat.png)
 
-[安装与账号说明](docs/desktop.md) · [构建和部署](docs/build-native.md) · [登录页](docs/native/login.png) · [窄窗口](docs/native/compact.png)
+[安装与账号说明](docs/desktop.md) · [构建和部署](docs/build-native.md) · [模块结构与依赖](docs/architecture.md) · [登录页](docs/native/login.png) · [窄窗口](docs/native/compact.png)
 
 ## 第一次使用
 
@@ -24,25 +24,20 @@
 ```text
 ECNUchat/
 ├── src/
-│   ├── gui/
-│   │   ├── app.py · login_dialog.py      连接、注册、登录、账号锁
-│   │   ├── assets/ecnu-science-building.png  理科大楼登录背景
-│   │   ├── main_window.py · chat_view.py  会话、消息、文件确认和媒体预览
-│   │   ├── people.py · app_pages.py       好友、群申请、设置
-│   │   ├── moments.py                     朋友圈时间线、发布与互动
-│   │   ├── call_audio.py · voice_bar.py   通话和录音
-│   │   └── engine_worker.py               网络后台任务、重连和界面更新
-│   ├── desktop_profile.py · device.py     系统密钥、设备签名、额外账号授权
-│   ├── client.py · store.py               收发、离线重试、本地记录与服务端存储
-│   ├── groups.py · social.py              群成员变更与好友关系
-│   ├── prekeys.py · x3dh.py               初始密钥协商
-│   ├── double_ratchet.py                  会话密钥更新
-│   ├── attachments.py · pio.py            加密分片、跨平台读写
-│   └── native_service.py · server.py       加密连接入口与消息中继
-├── desktop/                               Windows、macOS 打包和成品检查
-├── deploy/                                云机服务、账号授权工具、部署包清单
-├── tests/                                 隔离的测试服务和原生界面测试
-└── docs/                                  安装、维护、界面截图
+│   ├── gui/                           Qt 窗口、页面、音视频与交互
+│   ├── application/                   登录、重连、命令和查询
+│   ├── client_core/                   客户端会话、传输、媒体和本地库
+│   ├── prekeys.py · x3dh.py · double_ratchet.py  密钥协商和会话加密
+│   ├── shared/                        共同协议、帧格式和公开数据校验
+│   ├── native_service.py · server.py  中继服务入口和请求路由
+│   └── backend/                       账号、群、密文附件和服务端库
+├── desktop/                           Windows、macOS 打包和成品检查
+├── deploy/                            服务程序打包、部署和授权工具
+├── scripts/check_architecture.py      依赖方向、循环引用和打包清单检查
+├── tests/                             隔离的测试服务和原生界面测试
+└── docs/                              安装、架构、维护和界面截图
 ```
+
+详细的[模块树、消息流程和旧入口对照](docs/architecture.md)可用于定位改动。开发时在项目根目录运行 `python scripts/check_architecture.py`，无需打开应用或连接服务器。
 
 本分支从原生桌面代码独立演进。旧版技术说明保留在 [README-classic.md](README-classic.md)，历史实验保留在 `v2/`，均不进入桌面安装包或公网服务。旧网页的账号、缓存和聊天记录不迁入新版。内测版本没有经过独立安全审计，实验数据和历史截图不能代表本版本的实测结果。

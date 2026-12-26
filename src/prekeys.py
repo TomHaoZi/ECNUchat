@@ -31,6 +31,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 )
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
+from src.shared.verification import MLKEM768_PUB_LEN, PQ_OPK_PREFIX, verify_pq, verify_pq_opk, verify_spk
+
 try:
     from cryptography.hazmat.primitives.asymmetric import mlkem
 
@@ -39,7 +41,6 @@ except ImportError:  # pragma: no cover - 仅老版本 cryptography
     mlkem = None  # type: ignore[assignment]
     MLKEM_SUPPORTED = False
 
-MLKEM768_PUB_LEN = 1184
 MLKEM768_CT_LEN = 1088
 MLKEM768_SS_LEN = 32
 
@@ -48,8 +49,6 @@ OPK_REFILL_THRESHOLD = 5
 # 一次性 KEM 公钥 1184 字节。池子 8 把，注册包仍远小于 64KB。
 PQ_OPK_POOL_SIZE = 8
 PQ_OPK_REFILL_THRESHOLD = 2
-# 与长期 PQK 的签名输入分开，避免一次性公钥被服务器换进长期槽。
-PQ_OPK_PREFIX = b"pq-opk-v1\x00"
 _KEM_CACHE_MAX = 32
 _pub_cache: OrderedDict[bytes, Any] = OrderedDict()
 _priv_cache: OrderedDict[bytes, Any] = OrderedDict()
@@ -69,14 +68,6 @@ def generate_x25519() -> tuple[bytes, bytes]:
 def sign_spk(ik_sign_priv: bytes, spk_pub: bytes, username: str) -> bytes:
     data = spk_pub + username.encode("utf-8")
     return Ed25519PrivateKey.from_private_bytes(ik_sign_priv).sign(data)
-
-
-def verify_spk(ik_sign_pub: bytes, spk_pub: bytes, username: str, signature: bytes) -> None:
-    data = spk_pub + username.encode("utf-8")
-    try:
-        Ed25519PublicKey.from_public_bytes(ik_sign_pub).verify(signature, data)
-    except InvalidSignature as exc:
-        raise InvalidSignature("对方预密钥签名无效") from exc
 
 
 def sign_bytes(ik_sign_priv: bytes, data: bytes) -> bytes:
@@ -171,28 +162,10 @@ def sign_pq(ik_sign_priv: bytes, pq_pub: bytes, username: str) -> bytes:
     return Ed25519PrivateKey.from_private_bytes(ik_sign_priv).sign(data)
 
 
-def verify_pq(ik_sign_pub: bytes, pq_pub: bytes, username: str, signature: bytes) -> None:
-    data = pq_pub + username.encode("utf-8")
-    try:
-        Ed25519PublicKey.from_public_bytes(ik_sign_pub).verify(signature, data)
-    except InvalidSignature as exc:
-        raise InvalidSignature("对方 PQ 密钥签名无效") from exc
-
-
 def sign_pq_opk(ik_sign_priv: bytes, pq_opk_pub: bytes, username: str) -> bytes:
     """一次性封装公钥的签名。前缀 pq-opk-v1 与长期 PQK 的签名输入不同。"""
     data = PQ_OPK_PREFIX + pq_opk_pub + username.encode("utf-8")
     return Ed25519PrivateKey.from_private_bytes(ik_sign_priv).sign(data)
-
-
-def verify_pq_opk(
-    ik_sign_pub: bytes, pq_opk_pub: bytes, username: str, signature: bytes
-) -> None:
-    data = PQ_OPK_PREFIX + pq_opk_pub + username.encode("utf-8")
-    try:
-        Ed25519PublicKey.from_public_bytes(ik_sign_pub).verify(signature, data)
-    except InvalidSignature as exc:
-        raise InvalidSignature("对方一次性 PQ 预密钥签名无效") from exc
 
 
 @dataclass
