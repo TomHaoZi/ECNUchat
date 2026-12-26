@@ -4,7 +4,7 @@
 
 ![原生聊天窗口，使用虚构会话演示布局](docs/native/chat.png)
 
-[安装与账号说明](docs/desktop.md) · [构建和部署](docs/build-native.md) · [模块结构与依赖](docs/architecture.md) · [登录页](docs/native/login.png) · [窄窗口](docs/native/compact.png)
+[安装与账号说明](docs/desktop.md) · [构建和部署](docs/build-native.md) · [模块结构与依赖](docs/architecture.md) · [代码树与函数说明](docs/code-tree/README.md) · [登录页](docs/native/login.png) · [窄窗口](docs/native/compact.png)
 
 ## 第一次使用
 
