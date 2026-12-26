@@ -8,7 +8,7 @@ from typing import Any
 
 from src.client_core.conversations import send_target
 from src.client_core.engine import ChatEngine
-from src.shared.wire import fingerprint
+from src.shared.wire import ProtocolError, fingerprint
 from src.voice import wav_to_pcm
 
 SEND_ACTIONS = frozenset({"send", "send_voice", "send_file"})
@@ -112,17 +112,23 @@ async def perform(engine: ChatEngine, action: str, data: dict[str, Any]) -> Resu
             name = str(data["name"])
             await engine.create_group(name, list(data.get("members", [])))
             return Result(name, refresh=True)
+        case "group_invite":
+            message = await engine.invite_group_member(str(data["group"]), str(data["username"]))
+            return Result(message, refresh=True)
         case "group_join":
             await engine.request_group(str(data["group"]))
-            return Result("已申请加入，等待对方同意", refresh=True)
+            return Result("已申请加入，等待群主审批", refresh=True)
         case "group_respond" | "group_approve" | "group_deny":
             group = str(data["group"])
-            accept = action != "group_deny" and bool(data.get("accept"))
+            invite_id = data.get("invite_id")
+            accept = False if action == "group_deny" else data.get("accept")
+            if not isinstance(invite_id, str) or not invite_id or type(accept) is not bool:
+                raise ProtocolError("邀请信息不完整，请更新服务并刷新邀请")
             if action == "group_respond":
-                await engine.respond_group(group, accept)
+                message = await engine.respond_group(group, accept, invite_id=invite_id)
             else:
-                await engine.approve_group(group, str(data["username"]), accept)
-            return Result("已同意入群" if accept else "已拒绝入群", refresh=True)
+                message = await engine.approve_group(group, str(data["username"]), accept, invite_id=invite_id)
+            return Result(message, refresh=True)
         case "profile_set":
             saved = await engine.profile_set(
                 str(data.get("display_name") or ""), str(data.get("bio") or ""),

@@ -1,8 +1,6 @@
 # 桌面界面与交互
 
-[全部目录](README.md) · 37 个文件，819 处函数定义
-
-本页按群聊审批修订后的本地快照排列，改动尚未随客户端发布。
+[全部目录](README.md) · [交互版 HTML](https://github.com/TomHaoZi/ECNUchat/releases/download/v0.9.9/ECNUchat-0.9.9-CodeTree.html) · 37 个文件，819 处函数定义
 
 行号从 1 开始。匿名函数的行号后附列号，方便区分同一行的多个回调。
 

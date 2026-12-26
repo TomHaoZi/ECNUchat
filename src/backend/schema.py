@@ -143,6 +143,9 @@ def initialize(conn: sqlite3.Connection) -> None:
             kind TEXT NOT NULL,
             status TEXT NOT NULL,
             updated REAL NOT NULL,
+            invite_id TEXT NOT NULL,
+            owner_approved INTEGER NOT NULL DEFAULT 0,
+            invitee_accepted INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (group_name, username)
         );
         """
@@ -155,3 +158,36 @@ def initialize(conn: sqlite3.Connection) -> None:
     if "pq_sig" not in user_cols:
         conn.execute("ALTER TABLE users ADD COLUMN pq_sig BLOB")
     conn.commit()
+    _migrate_group_invites(conn)
+
+
+def _migrate_group_invites(conn: sqlite3.Connection) -> None:
+    """Preserve existing groups. Never count a member's old approval as the owner's."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(group_invites)")}
+    if "invite_id" in columns:
+        return
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("ALTER TABLE group_invites ADD COLUMN invite_id TEXT NOT NULL DEFAULT ''")
+        conn.execute("ALTER TABLE group_invites ADD COLUMN owner_approved INTEGER NOT NULL DEFAULT 0")
+        conn.execute("ALTER TABLE group_invites ADD COLUMN invitee_accepted INTEGER NOT NULL DEFAULT 0")
+        # In the old format a self-request recorded its approver in inviter.
+        conn.execute("""
+            UPDATE group_invites
+               SET invite_id=lower(hex(randomblob(16))),
+                   owner_approved=EXISTS (
+                       SELECT 1 FROM group_states AS g
+                        WHERE g.group_name=group_invites.group_name AND g.epoch=1
+                          AND g.signer=group_invites.inviter
+                          AND (kind='invite' OR status='accepted')
+                   ),
+                   invitee_accepted=(kind='request' OR status='accepted')
+             WHERE status IN ('pending','accepted')
+        """)
+        conn.execute("""
+            UPDATE group_invites
+               SET status=CASE WHEN owner_approved=1 AND invitee_accepted=1
+                               THEN 'accepted' ELSE 'pending' END,
+                   inviter=CASE WHEN kind='request' THEN '' ELSE inviter END
+             WHERE status IN ('pending','accepted')
+        """)

@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.gui.sidebar import invite_note, request_note, waiting_note
 from src.gui.widgets import AvatarWidget
 
 
@@ -45,14 +46,16 @@ def _section(text: str) -> QLabel:
     return label
 
 
-def _button(text: str, name: str, signal, *args: str, kind: str = "") -> QPushButton:
+def _button(text: str, name: str, signal, *args: str, kind: str = "",
+            invite_id: str | None = None) -> QPushButton:
     button = QPushButton(text)
     button.setObjectName("-".join((name, *args)))
     button.setCursor(Qt.CursorShape.PointingHandCursor)
     button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
     if kind:
         button.setProperty("kind", kind)
-    button.clicked.connect(lambda _checked=False: signal.emit(*args))
+    payload = args if invite_id is None else (*args, invite_id)
+    button.clicked.connect(lambda _checked=False: signal.emit(*payload))
     return button
 
 
@@ -106,10 +109,10 @@ class PeoplePanel(QWidget):
     unblockClicked = Signal(str)
     messageClicked = Signal(str)
     addClicked = Signal(str)
-    groupAcceptClicked = Signal(str)
-    groupRejectClicked = Signal(str)
-    groupApproveClicked = Signal(str, str)
-    groupDenyClicked = Signal(str, str)
+    groupAcceptClicked = Signal(str, str)
+    groupRejectClicked = Signal(str, str)
+    groupApproveClicked = Signal(str, str, str)
+    groupDenyClicked = Signal(str, str, str)
     groupJoinClicked = Signal(str)
     groupOpenClicked = Signal(str)
 
@@ -136,6 +139,7 @@ class PeoplePanel(QWidget):
             group_invites=matching("group_incoming", "inviter"),
             group_requests=matching("group_requests", "username"),
             group_outgoing=matching("group_outgoing", "username"),
+            group_joining=matching("group_joining", "inviter"),
         )
         self.setVisible(any(rows.values()))
         self.set_model(show_friends=False, **rows)
@@ -151,17 +155,18 @@ class PeoplePanel(QWidget):
         results: list[dict[str, Any]] | None = None,
         group_invites: list[dict[str, Any]] | None = None,
         group_outgoing: list[dict[str, Any]] | None = None,
+        group_joining: list[dict[str, Any]] | None = None,
         group_requests: list[dict[str, Any]] | None = None,
         group_results: list[dict[str, Any]] | None = None,
         show_friends: bool = True,
     ) -> None:
-        invited = {item.get("group") for item in group_invites or ()}
-        hits = [item for item in group_results or ()
-                if item.get("relation") != "invited" or item.get("name") not in invited]
+        pending = {item.get("group") for item in [*(group_invites or ()), *(group_joining or ())]}
+        hits = [item for item in group_results or () if item.get("name") not in pending]
         sections = (
             ("群邀请", group_invites, self._group_invite_card),
-            ("入群申请", group_requests, self._group_request_card),
-            ("等待对方入群", group_outgoing, self._group_outgoing_card),
+            ("群主审批", group_requests, self._group_request_card),
+            ("我的入群进度", group_joining, self._group_joining_card),
+            ("邀请进度", group_outgoing, self._group_outgoing_card),
             ("搜到的群", hits, self._group_result_card),
             ("搜索结果", results, self._result_card),
             ("新的朋友", incoming, self._incoming_card),
@@ -206,37 +211,49 @@ class PeoplePanel(QWidget):
         self.setMaximumHeight(height)
 
     def _group_invite_card(self, item: dict) -> QWidget:
-        group = str(item["group"])
+        group, token = str(item["group"]), str(item.get("invite_id") or "")
         return _card(
-            group, f"{item.get('inviter') or '好友'} 邀请你加入",
-            _button("同意", "agree", self.groupAcceptClicked, group),
-            _button("拒绝", "decline", self.groupRejectClicked, group, kind="quiet"),
+            group, invite_note(item),
+            _button("同意", "agree", self.groupAcceptClicked, group, invite_id=token),
+            _button("拒绝", "decline", self.groupRejectClicked, group, kind="quiet", invite_id=token),
         )
 
     def _group_request_card(self, item: dict) -> QWidget:
         group, user = str(item["group"]), str(item["username"])
+        token = str(item.get("invite_id") or "")
         return _card(
-            group, f"{user} 申请加入",
-            _button("同意", "allow", self.groupApproveClicked, group, user),
-            _button("拒绝", "deny", self.groupDenyClicked, group, user, kind="quiet"),
+            group, request_note(item),
+            _button("确认" if item.get("confirm") else "同意", "allow",
+                    self.groupApproveClicked, group, user, invite_id=token),
+            _button("拒绝", "deny", self.groupDenyClicked, group, user, kind="quiet", invite_id=token),
         )
 
+    def _group_joining_card(self, item: dict) -> QWidget:
+        return _card(str(item["group"]), waiting_note(item))
+
     def _group_outgoing_card(self, item: dict) -> QWidget:
-        return _card(str(item["group"]), f"已邀请 {item.get('username') or ''}，等待同意")
+        target = item["username"]
+        if not item["owner_approved"]:
+            note = "等待群主审批" if item["invitee_accepted"] else "等待群主和对方同意"
+        elif not item["invitee_accepted"]:
+            note = "等待对方同意"
+        else:
+            note = "双方已同意，等待群主同步名单"
+        return _card(str(item["group"]), f"邀请 {target} · {note}")
 
     def _group_result_card(self, item: dict) -> QWidget:
         name = str(item.get("name") or "")
         relation = item.get("relation")
+        if relation == "invited":
+            return self._group_invite_card({**item, "group": name})
         notes = {
             "member": "已加入",
-            "invited": f"{item.get('inviter') or '好友'} 邀请你加入",
-            "requested": "已申请，等待同意",
-            "joining": "正在加入",
+            "requested": waiting_note(item),
+            "joining": waiting_note(item),
             "discover": f"{item.get('via') or '好友'} 的群 · {item.get('size') or 0} 人",
         }
         actions = {
             "member": ("打开", "open-group", self.groupOpenClicked),
-            "invited": ("同意", "agree", self.groupAcceptClicked),
             "discover": ("申请加入", "ask", self.groupJoinClicked),
         }
         buttons = [_button(*actions[relation], name)] if relation in actions else []

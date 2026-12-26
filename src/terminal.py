@@ -43,11 +43,11 @@ HELP_TEXT = """命令
   /fingerprint 名字       16 组身份指纹，线下核对
   /pq status 名字         混合握手与 PQ 棘轮状态
   /group create 群名 成员…  建群并邀请。对方同意后才进群
-  /group add 群名 新成员   邀请好友，等待对方同意
+  /group add 群名 新成员   邀请好友，成员发起时还需群主审批
   /group accept 群名       同意入群邀请
   /group reject 群名       拒绝入群邀请
-  /group approve 群名 名字 同意别人的入群申请
-  /group deny 群名 名字    拒绝别人的入群申请
+  /group approve 群名 名字 群主同意申请或成员发出的邀请
+  /group deny 群名 名字    群主拒绝申请或成员发出的邀请
   /group 群名             打开已加入的群
   /users                  在线列表
   /history                当前会话记录
@@ -392,20 +392,11 @@ async def handle_line(engine: ChatEngine, line: str) -> CommandResult:
             await engine.create_group(parts[2], parts[3:])
             return CommandResult(notice=f"已创建群 {parts[2]}，等待对方同意")
         if parts[1] == "add" and len(parts) == 4:
-            await engine.invite_group_member(parts[2], parts[3])
-            return CommandResult(notice=f"已邀请 {parts[3]}，等待对方同意")
-        if parts[1] == "accept" and len(parts) == 3:
-            await engine.respond_group(parts[2], True)
-            return CommandResult(notice=f"已同意加入 {parts[2]}")
-        if parts[1] == "reject" and len(parts) == 3:
-            await engine.respond_group(parts[2], False)
-            return CommandResult(notice=f"已拒绝加入 {parts[2]}")
-        if parts[1] == "approve" and len(parts) == 4:
-            await engine.approve_group(parts[2], parts[3], True)
-            return CommandResult(notice=f"已同意 {parts[3]} 加入 {parts[2]}")
-        if parts[1] == "deny" and len(parts) == 4:
-            await engine.approve_group(parts[2], parts[3], False)
-            return CommandResult(notice=f"已拒绝 {parts[3]} 加入 {parts[2]}")
+            return CommandResult(notice=await engine.invite_group_member(parts[2], parts[3]))
+        if parts[1] in {"accept", "reject"} and len(parts) == 3:
+            return CommandResult(notice=await engine.respond_group(parts[2], parts[1] == "accept"))
+        if parts[1] in {"approve", "deny"} and len(parts) == 4:
+            return CommandResult(notice=await engine.approve_group(parts[2], parts[3], parts[1] == "approve"))
         if parts[1] not in engine.groups:
             raise ProtocolError(f"群 {parts[1]} 不存在")
         if parts[1] not in engine.group_chain:

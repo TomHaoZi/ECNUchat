@@ -494,7 +494,7 @@ class PeoplePicker(QDialog):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(stylesheet(palette))
         self.setMinimumSize(420, 560)
-        self.setWindowTitle("新建群组" if mode == "group" else "新建消息")
+        self.setWindowTitle({"group": "新建群组", "invite": "邀请好友入群"}.get(mode, "新建消息"))
         root = QVBoxLayout(self)
         root.setContentsMargins(12, 12, 12, 12)
         root.setSpacing(8)
@@ -539,7 +539,7 @@ class PeoplePicker(QDialog):
         root.addWidget(self.empty)
         root.addWidget(self.limit_hint)
         root.addLayout(buttons)
-        if mode == "chat":
+        if mode in {"chat", "invite"}:
             self.book.activated_key.connect(self._pick_one)
             self.finish_button.hide()
         self._refresh()
@@ -597,7 +597,7 @@ class PeoplePicker(QDialog):
         names = self.visible_names()
         if len(names) != 1:
             return
-        if self.mode == "chat":
+        if self.mode in {"chat", "invite"}:
             self._pick_one(f"dm:{names[0]}")
             return
         self.toggle(names[0])

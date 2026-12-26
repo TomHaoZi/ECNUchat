@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import sqlite3
 import time
 from pathlib import Path
 
@@ -11,7 +12,8 @@ import pytest
 import websockets
 
 from src.client import ChatEngine
-from src.protocol import ProtocolError
+from src.groups import build_add_state
+from src.protocol import ProtocolError, encode_group_state
 from src.server import ChatServer
 from src.social import THREE_DAYS, clean_avatar, clean_file_payload
 from src.store import ServerStore
@@ -260,3 +262,103 @@ async def _group_consent(tmp_path: Path) -> None:
         await bob.close()
         await carol.close()
         await eve.close()
+
+
+def test_member_invitation_needs_both_decisions(tmp_path: Path) -> None:
+    asyncio.run(_member_invitation(tmp_path))
+
+
+async def _member_invitation(tmp_path: Path) -> None:
+    store = ServerStore(tmp_path / "server.db")
+    server = ChatServer(store)
+    async with websockets.serve(server.handler, "127.0.0.1", 0, max_size=64 * 1024) as srv:
+        uri = f"ws://127.0.0.1:{srv.sockets[0].getsockname()[1]}"
+        owner, member, guest = [engine(tmp_path, user) for user in ("zoe", "amy", "bob")]
+        try:
+            for client in (owner, member, guest):
+                await client.connect(uri)
+            for client in (owner, guest):
+                await member.friend_request(client.username, "一起")
+                await client.friend_respond("amy", True)
+            for group in ("晚自习", "读书会"):
+                await owner.create_group(group, ["amy"])
+                assert store.group_members(group) == ["zoe"]
+                await member.respond_group(group, True)
+                await _wait_member(group, "amy", owner, member)
+                assert store.group_owner(group) == "zoe"  # The first name alphabetically is amy.
+                await member.invite_group_member(group, "bob")
+                await owner.refresh_group_invites()
+                await guest.refresh_group_invites()
+                request = next(i for i in owner.group_requests if i["group"] == group)
+                assert request["inviter"] == "amy"
+                assert not member.group_requests and group not in guest.groups
+                token = request["invite_id"]
+                approval = {"type": "group_approve", "group": group, "username": "bob",
+                            "invite_id": token, "accept": True}
+                with pytest.raises(ProtocolError, match="群主"):
+                    await member.request(approval, "group_invites")
+                with pytest.raises(ProtocolError, match="明确"):
+                    await owner.request({**approval, "accept": "false"}, "group_invites")
+                if group == "晚自习":
+                    await guest.respond_group(group, True)
+                    assert store.group_members(group) == ["amy", "zoe"]
+                    assert store.search_groups("bob", group)[0]["relation"] == "requested"
+                    state = build_add_state(owner.identity.ik_sign_priv, owner.group_chain[group][-1], "bob", "zoe")
+                    with pytest.raises(ProtocolError, match="同意"):
+                        await owner.request({"type": "group_add", "invite_id": token,
+                                             "state": encode_group_state(state)}, "group_update")
+                    await owner.approve_group(group, "bob", False)
+                    await member.invite_group_member(group, "bob")
+                    with pytest.raises(ProtocolError, match="失效"):
+                        await owner.request(approval, "group_invites")
+                    await guest.refresh_group_invites()
+                    await guest.respond_group(group, True)
+                    await owner.refresh_group_invites()
+                    await owner.approve_group(group, "bob", True)
+                else:
+                    await owner.approve_group(group, "bob", True)
+                    assert store.group_members(group) == ["amy", "zoe"]
+                    await guest.respond_group(group, False)
+                    await member.invite_group_member(group, "bob")
+                    await owner.refresh_group_invites()
+                    await owner.approve_group(group, "bob", True)
+                    await owner.close()
+                    await guest.refresh_group_invites()
+                    await guest.respond_group(group, True)
+                    assert store.group_members(group) == ["amy", "zoe"]
+                    owner = engine(tmp_path, "zoe")
+                    await owner.connect(uri)
+                await _wait_member(group, "bob", owner, member, guest)
+                assert store.get_group_invite(group, "bob") is None
+                assert store.latest_group_state(group).signer == "zoe"
+                assert len(store.load_group_states(group)) == 3
+        finally:
+            for client in (owner, member, guest):
+                await client.close()
+
+
+def test_upgrade_does_not_treat_member_as_owner(tmp_path: Path) -> None:
+    path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        CREATE TABLE group_invites(group_name TEXT, username TEXT, inviter TEXT, kind TEXT,
+            status TEXT, updated REAL, PRIMARY KEY(group_name,username));
+        CREATE TABLE group_states(group_name TEXT, epoch INTEGER, signer TEXT, state_json TEXT,
+            PRIMARY KEY(group_name,epoch));
+        INSERT INTO group_states VALUES('room',1,'zoe','{}'),('room',2,'amy','{}');
+        INSERT INTO group_invites VALUES
+            ('room','bob','amy','invite','accepted',1),
+            ('room','eve','zoe','invite','pending',1),
+            ('room','dan','amy','request','accepted',1);
+    """)
+    conn.close()
+    store = ServerStore(path)
+    for target in ("bob", "dan"):
+        row = store.get_group_invite("room", target)
+        assert row["status"] == "pending" and not row["owner_approved"] and row["invitee_accepted"]
+    row = store.get_group_invite("room", "eve")
+    assert row["owner_approved"] and not row["invitee_accepted"]
+    store.conn.close()
+    reopened = ServerStore(path)
+    assert reopened.get_group_invite("room", "eve")["invite_id"] == row["invite_id"]
+    reopened.conn.close()

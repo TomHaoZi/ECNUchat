@@ -82,11 +82,16 @@ class GroupService:
             raise ProtocolError("签署者必须是你自己")
         if not self.store.user_exists(newbie):
             raise ProtocolError("新成员未注册")
-        if not self.store.are_friends(username, newbie):
-            raise ProtocolError("只能把好友拉进群")
+        if username != self.store.group_owner(name):
+            raise ProtocolError("只有群主能签署新增成员的群名单")
         invite = self.store.get_group_invite(name, newbie)
-        if invite is None or invite["status"] != "accepted":
-            raise ProtocolError("对方还没同意入群")
+        if (not invite or invite["status"] != "accepted"
+                or not invite["owner_approved"] or not invite["invitee_accepted"]):
+            raise ProtocolError("需要群主和被邀请人都同意才能入群")
+        self._check_round(invite, msg)
+        if not self._eligible(invite):
+            await self._expire_invite(invite)
+            raise ProtocolError("好友关系已变化，请重新邀请")
         if len(state.members) > MAX_GROUP_MEMBERS:
             raise ProtocolError("群最多 8 人")
         try:
@@ -94,7 +99,10 @@ class GroupService:
             verify_group_state_sig(state, self.store.get_user(state.signer)[0])
         except GroupStateError as exc:
             raise ProtocolError(f"群状态签名无效：{exc}") from exc
-        self.store.admit_group_member(state, newbie)
+        try:
+            self.store.admit_group_member(state, newbie, invite["invite_id"])
+        except ValueError as exc:
+            raise ProtocolError(str(exc)) from exc
         await self._publish_state(state)
         log.info("group_add name=%s member=%s epoch=%s", name, newbie, state.epoch)
 
@@ -127,28 +135,60 @@ class GroupService:
         }))
 
     def _group_invite_state(self, username: str) -> dict[str, Any]:
-        invites = self.store.list_group_invites
-        return {
-            "type": "group_invites",
-            "incoming": invites(username=username, status="pending", kind="invite"),
-            "outgoing": invites(inviter=username, status="pending", kind="invite"),
-            "requests": invites(member=username, status="pending", kind="request"),
-            "ready": invites(inviter=username, status="accepted", unjoined=True),
-            "joining": invites(username=username, status="accepted", unjoined=True),
+        state: dict[str, Any] = {
+            "type": "group_invites", "approval_version": 2, "incoming": [], "outgoing": [],
+            "requests": [], "ready": [], "joining": [],
         }
+        for item in self.store.list_group_invites(related_to=username):
+            if item["username"] == username:
+                key = "joining" if item["invitee_accepted"] else "incoming"
+            elif item["owner"] == username:
+                if not item["owner_approved"]:
+                    key = "requests"
+                elif item["invitee_accepted"] and item["status"] == "accepted":
+                    key = "ready"
+                else:
+                    key = "outgoing"
+            else:
+                # Original inviter can follow progress but cannot approve or sign.
+                key = "outgoing"
+            state[key].append(item)
+        return state
 
     async def _push_group_invite(self, group: str, username: str) -> None:
         invite = self.store.get_group_invite(group, username)
-        if invite is None:
-            return
-        members = self.store.group_members(group)
-        payload = {"type": "group_invite", **invite, "size": len(members)}
-        targets = {username}
-        if invite.get("inviter"):
-            targets.add(str(invite["inviter"]))
-        if invite.get("kind") == "request":
-            targets.update(members)
-        await self._fanout_control(sorted(targets), dumps(payload))
+        if invite:
+            targets = {username, invite["owner"], invite["inviter"]} - {""}
+            # Offline notifications are hints only. Clients re-read the current round.
+            await self._fanout_control(sorted(targets), dumps({"type": "group_invite", "group": group}))
+
+    @staticmethod
+    def _check_round(invite: dict[str, Any], msg: dict[str, Any]) -> None:
+        if not msg.get("invite_id") or msg["invite_id"] != invite["invite_id"]:
+            raise ProtocolError("邀请已失效，请更新客户端并刷新邀请")
+
+    def _eligible(self, invite: dict[str, Any]) -> bool:
+        members = self.store.group_members(invite["group"])
+        target = invite["username"]
+        if invite["kind"] == "request":
+            return any(self.store.are_friends(target, member) for member in members)
+        inviter = invite["inviter"]
+        return inviter in members and self.store.are_friends(inviter, target)
+
+    async def _expire_invite(self, invite: dict[str, Any]) -> None:
+        self.store.expire_group_invite(invite["group"], invite["username"], invite["invite_id"])
+        await self._push_group_invite(invite["group"], invite["username"])
+
+    def _open_invite(self, group: str, target: str, inviter: str, size: int) -> None:
+        existing = self.store.get_group_invite(group, target)
+        if existing and existing["status"] in {"pending", "accepted"}:
+            raise ProtocolError("已有进行中的邀请或入群申请")
+        if size + self.store.pending_invite_count(group) >= MAX_GROUP_MEMBERS:
+            raise ProtocolError("群最多 8 人")
+        try:
+            self.store.start_group_invite(group, target, inviter)
+        except ValueError as exc:
+            raise ProtocolError(str(exc)) from exc
 
     async def on_group_invite(self, ws: Any, username: str, msg: dict[str, Any]) -> None:
         name = str(msg.get("group") or "")
@@ -168,14 +208,7 @@ class GroupService:
             raise ProtocolError("新成员未注册")
         if not self.store.are_friends(username, newbie):
             raise ProtocolError("只能邀请好友")
-        existing = self.store.get_group_invite(name, newbie)
-        if existing and existing["status"] == "pending":
-            raise ProtocolError("已经邀请过，等待对方同意")
-        if existing and existing["status"] == "accepted":
-            raise ProtocolError("对方已同意，正在加入")
-        if len(members) + self.store.pending_invite_count(name) >= MAX_GROUP_MEMBERS:
-            raise ProtocolError("群最多 8 人")
-        self.store.upsert_group_invite(name, newbie, username, "invite", "pending")
+        self._open_invite(name, newbie, username, len(members))
         await ws.send(dumps(self._group_invite_state(username)))
         await self._push_group_invite(name, newbie)
         log.info("group_invite name=%s by=%s user=%s", name, username, newbie)
@@ -183,21 +216,31 @@ class GroupService:
     async def on_group_respond(self, ws: Any, username: str, msg: dict[str, Any]) -> None:
         name = str(msg.get("group") or "")
         validate_group_name(name)
-        invite = self.store.get_group_invite(name, username)
-        if invite is None or invite["status"] != "pending" or invite["kind"] != "invite":
-            raise ProtocolError("没有待处理的入群邀请")
-        if bool(msg.get("accept")):
-            self.store.upsert_group_invite(name, username, invite["inviter"], "invite", "accepted")
-            await self._fanout_control(
-                [invite["inviter"]],
-                dumps({"type": "group_join_ready", "group": name, "username": username}),
-            )
-            log.info("group_accept name=%s user=%s", name, username)
-        else:
-            self.store.upsert_group_invite(name, username, invite["inviter"], "invite", "rejected")
-            log.info("group_reject name=%s user=%s", name, username)
-        await self._push_group_invite(name, username)
-        await ws.send(dumps(self._group_invite_state(username)))
+        await self._decide(ws, name, username, username, msg)
+
+    async def _decide(self, ws: Any, name: str, target: str, actor: str, msg: dict[str, Any]) -> None:
+        accept = msg.get("accept")
+        if type(accept) is not bool:
+            raise ProtocolError("请明确选择同意或拒绝")
+        invite = self.store.get_group_invite(name, target)
+        if not invite or invite["status"] not in {"pending", "accepted"}:
+            raise ProtocolError("没有待处理的入群邀请或申请")
+        self._check_round(invite, msg)
+        if actor == target and invite["kind"] != "invite":
+            raise ProtocolError("不能审批自己的入群申请")
+        if accept and not self._eligible(invite):
+            await self._expire_invite(invite)
+            raise ProtocolError("好友关系已变化，请重新邀请")
+        try:
+            if invite["status"] == "accepted" and actor == invite["owner"] and not accept:
+                # The owner may decline a recovered signing job before the roster is committed.
+                self.store.expire_group_invite(name, target, invite["invite_id"])
+            else:
+                self.store.decide_group_invite(name, target, invite["invite_id"], actor, accept)
+        except ValueError as exc:
+            raise ProtocolError(str(exc)) from exc
+        await self._push_group_invite(name, target)
+        await ws.send(dumps(self._group_invite_state(actor)))
 
     async def on_group_join_request(self, ws: Any, username: str, msg: dict[str, Any]) -> None:
         name = str(msg.get("group") or "")
@@ -209,14 +252,7 @@ class GroupService:
             raise ProtocolError("已在群里")
         if not any(self.store.are_friends(username, member) for member in members):
             raise ProtocolError("只能申请好友所在的群")
-        existing = self.store.get_group_invite(name, username)
-        if existing and existing["status"] == "pending":
-            raise ProtocolError("已经申请过，等待对方同意")
-        if existing and existing["status"] == "accepted":
-            raise ProtocolError("对方已同意，正在加入")
-        if len(members) + self.store.pending_invite_count(name) >= MAX_GROUP_MEMBERS:
-            raise ProtocolError("群最多 8 人")
-        self.store.upsert_group_invite(name, username, "", "request", "pending")
+        self._open_invite(name, username, "", len(members))
         await ws.send(dumps(self._group_invite_state(username)))
         await self._push_group_invite(name, username)
         log.info("group_join_request name=%s user=%s", name, username)
@@ -226,25 +262,9 @@ class GroupService:
         newbie = str(msg.get("username") or "")
         validate_group_name(name)
         validate_username(newbie)
-        if username not in self.store.group_members(name):
-            raise ProtocolError("只有群成员能同意申请")
-        invite = self.store.get_group_invite(name, newbie)
-        if invite is None or invite["status"] != "pending" or invite["kind"] != "request":
-            raise ProtocolError("没有待处理的入群申请")
-        if not self.store.are_friends(username, newbie):
-            raise ProtocolError("只能同意好友的入群申请")
-        if bool(msg.get("accept")):
-            self.store.upsert_group_invite(name, newbie, username, "request", "accepted")
-            await self._fanout_control(
-                [username],
-                dumps({"type": "group_join_ready", "group": name, "username": newbie}),
-            )
-            log.info("group_approve name=%s by=%s user=%s", name, username, newbie)
-        else:
-            self.store.upsert_group_invite(name, newbie, username, "request", "rejected")
-            log.info("group_deny name=%s by=%s user=%s", name, username, newbie)
-        await self._push_group_invite(name, newbie)
-        await ws.send(dumps(self._group_invite_state(username)))
+        if username != self.store.group_owner(name):
+            raise ProtocolError("只有群主能审批入群")
+        await self._decide(ws, name, newbie, username, msg)
 
     async def on_group_invite_sync(self, ws: Any, username: str, _msg: dict[str, Any]) -> None:
         await ws.send(dumps(self._group_invite_state(username)))

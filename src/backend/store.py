@@ -8,6 +8,7 @@ import re
 import shutil
 import sqlite3
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -238,9 +239,10 @@ class ServerStore:
             )
             self._insert_group_state(state)
             self.conn.executemany(
-                """INSERT INTO group_invites(group_name, username, inviter, kind, status, updated)
-                   VALUES(?,?,?,'invite','pending',?)""",
-                [(state.name, name, state.signer, time.time()) for name in invites],
+                """INSERT INTO group_invites
+                   (group_name, username, inviter, kind, status, updated, invite_id, owner_approved)
+                   VALUES(?,?,?,'invite','pending',?,?,1)""",
+                [(state.name, name, state.signer, time.time(), uuid.uuid4().hex) for name in invites],
             )
 
     def group_exists(self, name: str) -> bool:
@@ -254,12 +256,24 @@ class ServerStore:
         ).fetchall()
         return [r[0] for r in rows]
 
-    def admit_group_member(self, state: GroupState, username: str) -> None:
-        """Do not consume consent without recording the new signed membership."""
+    def group_owner(self, name: str) -> str:
+        """The verified first signer stays the owner regardless of member order or later signers."""
+        row = self.conn.execute(
+            "SELECT signer FROM group_states WHERE group_name=? AND epoch=1", (name,)
+        ).fetchone()
+        return str(row[0]) if row else ""
+
+    def admit_group_member(self, state: GroupState, username: str, invite_id: str) -> None:
+        """Consume this exact pair of approvals and append the signed roster atomically."""
         with self.conn:
             result = self.conn.execute(
-                "DELETE FROM group_invites WHERE group_name=? AND username=? AND status='accepted'",
-                (state.name, username),
+                """DELETE FROM group_invites
+                   WHERE group_name=? AND username=? AND invite_id=? AND status='accepted'
+                     AND owner_approved=1 AND invitee_accepted=1
+                     AND EXISTS (SELECT 1 FROM group_states AS g
+                                 WHERE g.group_name=group_invites.group_name
+                                   AND g.epoch=1 AND g.signer=?)""",
+                (state.name, username, invite_id, state.signer),
             )
             if result.rowcount != 1:
                 raise ValueError("入群邀请已经失效")
@@ -273,88 +287,116 @@ class ServerStore:
         rows = self.conn.execute("SELECT name FROM groups ORDER BY name").fetchall()
         return [str(row[0]) for row in rows]
 
-    def upsert_group_invite(
-        self,
-        group: str,
-        username: str,
-        inviter: str,
-        kind: str,
-        status: str,
-    ) -> None:
+    def start_group_invite(self, group: str, username: str, inviter: str) -> None:
+        """An empty inviter denotes an application submitted by the prospective member."""
+        owner = self.group_owner(group)
+        if not owner:
+            raise ValueError("群缺少创建记录")
         with self.conn:
-            self.conn.execute(
+            result = self.conn.execute(
                 """
-                INSERT INTO group_invites(group_name, username, inviter, kind, status, updated)
-                VALUES(?,?,?,?,?,?)
+                INSERT INTO group_invites
+                    (group_name, username, inviter, kind, status, updated, invite_id,
+                     owner_approved, invitee_accepted)
+                VALUES(?,?,?,?,'pending',?,?,?,?)
                 ON CONFLICT(group_name, username) DO UPDATE SET
-                    inviter=excluded.inviter,
-                    kind=excluded.kind,
-                    status=excluded.status,
-                    updated=excluded.updated
+                    inviter=excluded.inviter, kind=excluded.kind, status=excluded.status,
+                    updated=excluded.updated, invite_id=excluded.invite_id,
+                    owner_approved=excluded.owner_approved, invitee_accepted=excluded.invitee_accepted
+                WHERE group_invites.status='rejected'
                 """,
-                (group, username, inviter, kind, status, time.time()),
+                (group, username, inviter, "invite" if inviter else "request", time.time(),
+                 uuid.uuid4().hex, int(inviter == owner), int(not inviter)),
             )
+            if result.rowcount != 1:
+                raise ValueError("已有进行中的入群邀请或申请")
+
+    def decide_group_invite(self, group: str, username: str, invite_id: str,
+                            actor: str, accept: bool) -> None:
+        """Record one authenticated decision. A refusal closes this round permanently."""
+        if type(accept) is not bool:
+            raise ValueError("入群决定必须为同意或拒绝")
+        if actor == username:
+            vote, other = "invitee_accepted", "owner_approved"
+        elif actor == self.group_owner(group):
+            vote, other = "owner_approved", "invitee_accepted"
+        else:
+            raise ValueError("无权处理此邀请")
+        with self.conn:
+            result = self.conn.execute(
+                f"""UPDATE group_invites
+                       SET {vote}=?, updated=?,
+                           status=CASE WHEN ?=0 THEN 'rejected'
+                                       WHEN {other}=1 THEN 'accepted' ELSE 'pending' END
+                     WHERE group_name=? AND username=? AND invite_id=?
+                       AND status='pending' AND {vote}=0""",
+                (int(accept), time.time(), int(accept), group, username, invite_id),
+            )
+            if result.rowcount != 1:
+                raise ValueError("邀请已处理或已失效，请刷新")
+
+    def expire_group_invite(self, group: str, username: str, invite_id: str) -> None:
+        with self.conn:
+            result = self.conn.execute(
+                """UPDATE group_invites SET status='rejected', updated=?
+                   WHERE group_name=? AND username=? AND invite_id=?
+                     AND status IN ('pending','accepted')""",
+                (time.time(), group, username, invite_id),
+            )
+            if result.rowcount != 1:
+                raise ValueError("邀请已处理或已失效")
 
     def get_group_invite(self, group: str, username: str) -> dict[str, Any] | None:
         rows = self.list_group_invites(group=group, username=username)
         return rows[0] if rows else None
 
     def list_group_invites(
-        self,
-        *,
-        group: str | None = None,
-        username: str | None = None,
-        inviter: str | None = None,
-        status: str | None = None,
-        kind: str | None = None,
-        member: str | None = None,
-        unjoined: bool = False,
+        self, *, group: str | None = None, username: str | None = None,
+        related_to: str | None = None,
     ) -> list[dict[str, Any]]:
+        """Project active invitations to the invitee, original inviter and founding owner only."""
         clauses: list[str] = []
         args: list[str] = []
-        for column, value in (
-            ("group_name", group),
-            ("username", username),
-            ("inviter", inviter),
-            ("status", status),
-            ("kind", kind),
-        ):
-            if value is not None:
-                clauses.append(f"{column}=?")
-                args.append(value)
-        if member is not None:
-            clauses.append("""EXISTS (SELECT 1 FROM group_members AS m
-                              WHERE m.group_name=group_invites.group_name AND m.username=?)""")
-            args.append(member)
-        if unjoined:
-            clauses.append("""NOT EXISTS (SELECT 1 FROM group_members AS m
-                              WHERE m.group_name=group_invites.group_name
-                              AND m.username=group_invites.username)""")
-        order = "group_name, updated DESC" if member is not None else "updated DESC"
+        if group is not None:
+            clauses.append("i.group_name=?")
+            args.append(group)
+        if username is not None:
+            clauses.append("i.username=?")
+            args.append(username)
+        if related_to is not None:
+            clauses.extend((
+                "(i.username=? OR i.inviter=? OR g.signer=?)",
+                "i.status IN ('pending','accepted')",
+                "NOT EXISTS (SELECT 1 FROM group_members AS m "
+                "WHERE m.group_name=i.group_name AND m.username=i.username)",
+            ))
+            args.extend((related_to, related_to, related_to))
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         rows = self.conn.execute(
-            f"""
-            SELECT group_name, username, inviter, kind, status, updated
-            FROM group_invites{where}
-            ORDER BY {order}
-            """,
+            f"""SELECT i.group_name, i.username, i.inviter, i.kind, i.status, i.updated,
+                       i.invite_id, i.owner_approved, i.invitee_accepted, g.signer
+                  FROM group_invites AS i JOIN group_states AS g
+                    ON g.group_name=i.group_name AND g.epoch=1
+                  {where} ORDER BY i.updated DESC""",
             args,
         ).fetchall()
         return [
             {
-                "group": str(row[0]),
-                "username": str(row[1]),
-                "inviter": str(row[2]),
-                "kind": str(row[3]),
-                "status": str(row[4]),
-                "updated": float(row[5]),
+                "group": str(row[0]), "username": str(row[1]), "inviter": str(row[2]),
+                "kind": str(row[3]), "status": str(row[4]), "updated": float(row[5]),
+                "invite_id": str(row[6]), "owner_approved": bool(row[7]),
+                "invitee_accepted": bool(row[8]), "owner": str(row[9]),
             }
             for row in rows
         ]
 
     def pending_invite_count(self, group: str) -> int:
+        # Accepted invitations still reserve a seat while the owner's device is offline.
         row = self.conn.execute(
-            "SELECT COUNT(*) FROM group_invites WHERE group_name=? AND status='pending'",
+            """SELECT COUNT(*) FROM group_invites AS i
+               WHERE i.group_name=? AND i.status IN ('pending','accepted')
+                 AND NOT EXISTS (SELECT 1 FROM group_members AS m
+                                 WHERE m.group_name=i.group_name AND m.username=i.username)""",
             (group,),
         ).fetchone()
         return int(row[0]) if row else 0
@@ -380,33 +422,18 @@ class ServerStore:
                         "members": members,
                     }
                 )
-            elif (
-                invite is not None
-                and invite["status"] == "pending"
-                and invite["kind"] == "invite"
-            ):
-                found.append(
-                    {
-                        "name": name,
-                        "relation": "invited",
-                        "size": len(members),
-                        "inviter": invite["inviter"],
-                    }
-                )
-            elif (
-                invite is not None
-                and invite["status"] == "pending"
-                and invite["kind"] == "request"
-            ):
-                found.append(
-                    {
-                        "name": name,
-                        "relation": "requested",
-                        "size": len(members),
-                    }
-                )
-            elif invite is not None and invite["status"] == "accepted" and viewer not in members:
-                found.append({"name": name, "relation": "joining", "size": len(members)})
+            elif invite is not None and invite["status"] in {"pending", "accepted"}:
+                if not invite["invitee_accepted"]:
+                    relation = "invited"
+                elif not invite["owner_approved"]:
+                    relation = "requested"
+                else:
+                    relation = "joining"
+                found.append({
+                    "name": name, "relation": relation, "size": len(members),
+                    "inviter": invite["inviter"], "invite_id": invite["invite_id"],
+                    "owner_approved": invite["owner_approved"], "kind": invite["kind"],
+                })
             else:
                 overlap = [member for member in members if member in friends]
                 if overlap:

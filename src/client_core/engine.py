@@ -18,6 +18,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from src.client_core.calls import CallController
 from src.client_core.feed import MomentFeed
 from src.client_core.group_history import GroupHistory
+from src.client_core.group_invites import GroupApprovals, InviteKey, find_invite, invite_key
 from src.client_core.media import MediaLibrary
 from src.client_core.transfers import FileTransfers
 from src.client_core.conversations import Incoming, _thread_token, latest_thread, split_dm_conv
@@ -125,7 +126,8 @@ class ChatEngine:
     group_outgoing: list[dict[str, Any]] = field(default_factory=list)
     group_requests: list[dict[str, Any]] = field(default_factory=list)
     group_joining: list[dict[str, Any]] = field(default_factory=list)
-    _sign_queue: set[tuple[str, str]] = field(default_factory=set)
+    _approvals: GroupApprovals = field(init=False, repr=False)
+    _approval_supported: bool | None = field(default=None, init=False)
     _group_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
     _channel: RequestChannel = field(default_factory=RequestChannel, init=False)
     _incoming_raw: asyncio.Queue = field(default_factory=asyncio.Queue)
@@ -143,6 +145,7 @@ class ChatEngine:
 
     def __post_init__(self, password: str) -> None:
         self.group_history = GroupHistory(self.store, self.groups, self.group_chain)
+        self._approvals = GroupApprovals(self.store, self.username)
         self.calls = CallController(self)
         self.feed = MomentFeed(self.username, self.moments, self.request, self.friend_names, self.inbox.put_nowait)
         self.media = MediaLibrary(self.store)
@@ -168,7 +171,6 @@ class ChatEngine:
             )
             engine.group_history.restore()
             engine.threads = store.load_threads()
-            engine._sign_queue = engine._load_sign_queue()
             clear_playback_files(store.path)
             for peer in store.list_sessions():
                 state = store.load_session(peer)
@@ -427,11 +429,9 @@ class ChatEngine:
             # Photo downloads must not block processing chat envelopes or calls.
             if self.feed.visible:
                 self.feed.schedule(notify=True)
-        elif typ == "group_invite":
+        elif typ in {"group_invite", "group_join_ready"}:
+            # Even a delayed pre-upgrade notification only triggers a fresh read.
             await self._refresh_group_invites_quietly()
-            await self.inbox.put(Incoming("系统", "", None, "presence"))
-        elif typ == "group_join_ready":
-            await self._complete_join(str(msg.get("group") or ""), str(msg.get("username") or ""))
             await self.inbox.put(Incoming("系统", "", None, "presence"))
         elif typ == "error":
             self.last_error = msg.get("message")
@@ -1471,30 +1471,41 @@ class ChatEngine:
     async def list_users(self) -> dict[str, Any]:
         return await self.request({"type": "list_users"}, "users")
 
-    def _load_sign_queue(self) -> set[tuple[str, str]]:
-        raw = self.store.load_ui_value("group_sign_queue", "[]")
-        try:
-            data = json.loads(raw)
-        except Exception:
-            return set()
-        found: set[tuple[str, str]] = set()
-        if isinstance(data, list):
-            for item in data:
-                if isinstance(item, (list, tuple)) and len(item) == 2:
-                    found.add((str(item[0]), str(item[1])))
-        return found
-
-    def _save_sign_queue(self) -> None:
-        self.store.save_ui_value(
-            "group_sign_queue",
-            json.dumps(sorted(self._sign_queue), ensure_ascii=False),
-        )
-
-    def _apply_group_invites(self, msg: dict[str, Any]) -> None:
+    async def _apply_group_invites(self, msg: dict[str, Any], *,
+                                   sent: tuple[str, list[str]] | None = None,
+                                   approved: InviteKey | None = None) -> None:
+        self._approval_supported = msg.get("approval_version") == 2
+        if not self._approval_supported:
+            # An older service lets members admit one another. Never use that path.
+            self.last_error = "群聊服务需要升级，暂时无法处理入群邀请"
+            return
+        confirm = self._approvals.reconcile(msg, sent=sent, approved=approved)
         self.group_incoming = list(msg.get("incoming") or [])
         self.group_outgoing = list(msg.get("outgoing") or [])
-        self.group_requests = list(msg.get("requests") or [])
+        self.group_requests = [*(msg.get("requests") or []), *confirm]
         self.group_joining = list(msg.get("joining") or [])
+        for key in sorted(self._approvals.ready):
+            await self._complete_join(key)
+
+    async def _require_group_approval(self) -> None:
+        if self._approval_supported is None:
+            await self.refresh_group_invites()
+        if not self._approval_supported:
+            raise ProtocolError("请先升级群聊服务，当前版本不支持群主与被邀请人分别确认")
+
+    async def _pending_invite(self, group: str, target: str, invite_id: str | None) -> dict[str, Any]:
+        """The terminal can act immediately after creation, before the push arrives."""
+        await self._require_group_approval()
+        for attempt in range(2):
+            items = self.group_incoming if target == self.username else self.group_requests
+            item = find_invite(items, group, target, invite_id)
+            if item:
+                return item
+            if not attempt:
+                await self.refresh_group_invites()
+        if target == self.username:
+            raise ProtocolError("没有待处理的群邀请")
+        raise ProtocolError("只有群主能处理当前待审批的入群申请")
 
     async def _refresh_group_invites_quietly(self) -> None:
         try:
@@ -1504,46 +1515,24 @@ class ChatEngine:
 
     async def refresh_group_invites(self) -> None:
         state = await self.request({"type": "group_invite_sync"}, "group_invites")
-        self._apply_group_invites(state)
-        for item in list(state.get("ready") or []):
-            await self._complete_join(str(item.get("group") or ""), str(item.get("username") or ""))
+        await self._apply_group_invites(state)
 
-    async def _complete_join(self, group: str, username: str) -> None:
-        """对方已经同意后，由当初发出邀请或点了同意的成员补签群状态。"""
-        if not group or not username or username == self.username:
-            return
-        if (group, username) not in self._sign_queue:
-            return
+    async def _complete_join(self, key: InviteKey) -> None:
+        """Serialize roster changes and recheck that this exact round still has consent."""
+        group, username, invite_id = key
         lock = self._group_locks.setdefault(group, asyncio.Lock())
         async with lock:
-            if (group, username) not in self._sign_queue:
-                return
-            if group not in self.group_chain:
-                try:
-                    await self.sync_group(group)
-                except ProtocolError:
-                    return
-            if group not in self.group_chain:
-                return
-            if username in set(self.groups.get(group, [])):
-                self._sign_queue.discard((group, username))
-                self._save_sign_queue()
+            if key not in self._approvals.ready:
                 return
             try:
-                await self.add_group_member(group, username)
+                if group not in self.group_chain:
+                    await self.sync_group(group)
+                if username not in self.groups.get(group, []):
+                    await self.add_group_member(group, username, invite_id=invite_id)
+                self._approvals.finish(key)
             except ProtocolError as exc:
-                text = str(exc)
-                if "已在" in text:
-                    self._sign_queue.discard((group, username))
-                    self._save_sign_queue()
-                    return
-                if "同意" in text or "新增" in text:
-                    return
-                self.last_error = text
-                await self.inbox.put(Incoming("", "", group, "sys", text))
-                return
-            self._sign_queue.discard((group, username))
-            self._save_sign_queue()
+                self.last_error = str(exc)
+                await self.inbox.put(Incoming("", "", group, "sys", str(exc)))
 
     def _accept_thread(
         self, sender: str, group: str | None, extra: dict[str, Any]
@@ -1620,6 +1609,7 @@ class ChatEngine:
         return self.media.save_attachment(conv, body, dest_path, blob_id, mime)
 
     async def create_group(self, name: str, members: list[str]) -> None:
+        await self._require_group_approval()
         invites = [member for member in dict.fromkeys(members) if member and member != self.username]
         state = build_genesis_state(
             self.identity.ik_sign_priv, name, self.username, [self.username]
@@ -1636,65 +1626,83 @@ class ChatEngine:
         self.group_history.commit([state])
         self.current_group = name
         self.current_peer = None
-        for member in invites:
-            self._sign_queue.add((name, member))
-        self._save_sign_queue()
         notice = f"你创建了群 {name}"
         if invites:
             notice += f"，已邀请 {'、'.join(invites)}，等待同意"
         self.store.add_history(f"group:{name}", "系统", notice)
-        await self.refresh_group_invites()
+        result = await self.request({"type": "group_invite_sync"}, "group_invites")
+        await self._apply_group_invites(result, sent=(name, invites))
 
-    async def invite_group_member(self, name: str, member: str) -> None:
+    async def invite_group_member(self, name: str, member: str) -> str:
+        await self._require_group_approval()
         result = await self.request(
             {"type": "group_invite", "group": name, "username": member},
             "group_invites",
         )
-        self._apply_group_invites(result)
-        self._sign_queue.add((name, member))
-        self._save_sign_queue()
+        await self._apply_group_invites(result, sent=(name, [member]))
+        owner = self.group_chain.get(name)
+        waiting = "等待对方同意" if owner and owner[0].signer == self.username else "等待群主和对方同意"
+        return f"已邀请 {member}，{waiting}"
 
-    async def respond_group(self, name: str, accept: bool) -> None:
+    async def respond_group(self, name: str, accept: bool, *, invite_id: str | None = None) -> str:
+        item = await self._pending_invite(name, self.username, invite_id)
         result = await self.request(
-            {"type": "group_respond", "group": name, "accept": bool(accept)},
+            {"type": "group_respond", "group": name, "accept": accept, "invite_id": item["invite_id"]},
             "group_invites",
         )
-        self._apply_group_invites(result)
+        await self._apply_group_invites(result)
+        if not accept:
+            return "已拒绝群邀请"
+        if any(i["group"] == name and not i["owner_approved"] for i in self.group_joining):
+            return "已同意邀请，等待群主审批"
+        return "已同意邀请，正在同步群名单"
 
     async def request_group(self, name: str) -> None:
+        await self._require_group_approval()
         result = await self.request(
             {"type": "group_join_request", "group": name},
             "group_invites",
         )
-        self._apply_group_invites(result)
+        await self._apply_group_invites(result)
 
-    async def approve_group(self, name: str, member: str, accept: bool) -> None:
-        result = await self.request(
-            {
-                "type": "group_approve",
-                "group": name,
-                "username": member,
-                "accept": bool(accept),
-            },
-            "group_invites",
-        )
-        self._apply_group_invites(result)
-        if accept:
-            self._sign_queue.add((name, member))
-            self._save_sign_queue()
-            await self._complete_join(name, member)
+    async def approve_group(self, name: str, member: str, accept: bool, *, invite_id: str | None = None) -> str:
+        item = await self._pending_invite(name, member, invite_id)
+        if item.get("owner") != self.username or member == self.username:
+            raise ProtocolError("只有群主能审批入群")
+        if item.get("confirm") and accept is True:
+            # The server has both decisions but this device lacks the original signing job.
+            result = await self.request({"type": "group_invite_sync"}, "group_invites")
+        else:
+            result = await self.request(
+                {"type": "group_approve", "group": name, "username": member,
+                 "invite_id": item["invite_id"], "accept": accept},
+                "group_invites",
+            )
+        await self._apply_group_invites(result, approved=invite_key(item) if accept is True else None)
+        if not accept:
+            return "已拒绝入群"
+        if member in self.groups.get(name, []):
+            return f"{member} 已加入群聊"
+        if any(i["invite_id"] == item["invite_id"] for i in self.group_outgoing):
+            return "群主已同意，等待被邀请人确认"
+        return "请查看最新群名单"
 
     async def search_groups(self, query: str) -> dict[str, Any]:
         return await self.request({"type": "group_search", "query": query}, "group_search")
 
-    async def add_group_member(self, name: str, member: str) -> None:
+    async def add_group_member(self, name: str, member: str, *, invite_id: str = "") -> None:
+        if (name, member, invite_id) not in self._approvals.ready:
+            raise ProtocolError("需要群主和被邀请人都同意才能入群")
         previous = self.group_history.latest(name)
+        if self.group_chain[name][0].signer != self.username:
+            raise ProtocolError("只有群主能签署新名单")
         state = build_add_state(
             self.identity.ik_sign_priv, previous, member, self.username
         )
         await self.request(
             {
                 "type": "group_add",
+                "invite_id": invite_id,
                 "group": name,
                 "member": member,
                 "state": encode_group_state(state),

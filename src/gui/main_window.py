@@ -40,13 +40,16 @@ from src.gui.portrait_book import PortraitBook
 from src.gui.moments import MomentBoard
 from src.attachments import MAX_FILE_BYTES, format_size, guess_mime, media_kind
 from src.client_core.conversations import latest_thread, split_dm_conv
-from src.shared.wire import ProtocolError, validate_group_name
+from src.shared.wire import MAX_GROUP_MEMBERS, ProtocolError, validate_group_name
 from src.gui.chat_view import ConversationList, MessageList, group_flags
 from src.gui.icons import icon
 from src.gui.attachment_ui import AttachmentPanel, choose_attachment
 from src.gui.people import ContactBook, PeoplePicker, build_directory, people_from_snapshot
 from src.gui.engine_worker import EngineWorker
-from src.gui.sidebar import conversation_items, conversation_title, invitations, search_items, split_request
+from src.gui.sidebar import (
+    conversation_items, conversation_title, group_action_item, invite_note, request_note,
+    resolve_group_action, search_items, split_request, waiting_note,
+)
 from src.gui.history import history_items, message_item
 from src.gui.logic import (
     drop_orphan_dates,
@@ -192,7 +195,7 @@ class MainWindow(QMainWindow):
         self.update_snapshot(initial)
         self.update_header()
         self.banner.set_mode("hidden" if self._connected else "error", "" if self._connected else "未连接")
-        saved = str(initial.get("current_conv") or "")
+        saved = resolve_group_action(initial, str(initial.get("current_conv") or ""))
         if saved:
             QTimer.singleShot(0, lambda: self.open_conversation(saved))
         QTimer.singleShot(0, lambda: self.worker.submit("users"))
@@ -357,19 +360,19 @@ class MainWindow(QMainWindow):
             lambda name: self.worker.submit("friend_request", username=name, greeting="")
         )
         self.people_panel.groupAcceptClicked.connect(
-            lambda name: self.worker.submit("group_respond", group=name, accept=True)
+            lambda name, token: self.worker.submit("group_respond", group=name, accept=True, invite_id=token)
         )
         self.people_panel.groupRejectClicked.connect(
-            lambda name: self.worker.submit("group_respond", group=name, accept=False)
+            lambda name, token: self.worker.submit("group_respond", group=name, accept=False, invite_id=token)
         )
         self.people_panel.groupApproveClicked.connect(
-            lambda group, username: self.worker.submit(
-                "group_approve", group=group, username=username, accept=True
+            lambda group, username, token: self.worker.submit(
+                "group_approve", group=group, username=username, accept=True, invite_id=token
             )
         )
         self.people_panel.groupDenyClicked.connect(
-            lambda group, username: self.worker.submit(
-                "group_deny", group=group, username=username
+            lambda group, username, token: self.worker.submit(
+                "group_deny", group=group, username=username, invite_id=token
             )
         )
         self.people_panel.groupJoinClicked.connect(
@@ -845,7 +848,14 @@ class MainWindow(QMainWindow):
         self.worker.submit("set_ui", reduce_motion="1" if enabled else "0")
 
     def update_snapshot(self, data: dict[str, Any]) -> None:
+        changed = any(data.get(key) != self.snapshot_data.get(key) for key in
+                      ("groups", "group_incoming", "group_joining", "group_requests"))
         self.snapshot_data = data
+        query = self.search.text().strip()
+        if changed and query:
+            self._group_hits = []
+            self.worker.submit("search_groups", query=query)
+            self._render_search()
         self.portraits.sync(data)
         if not self.search.text().strip():
             self.rebuild_conversations()
@@ -864,10 +874,18 @@ class MainWindow(QMainWindow):
         if self._page_index == 2 and "moments" in data:
             self.moment_board.set_moments(list(data.get("moments") or []))
         conv = self.current_conv or ""
-        if conv.startswith("invite:") and conv[7:] in self.snapshot_data.get("groups", {}):
-            self.open_conversation(f"group:{conv[7:]}")
-        elif conv.startswith("joining:") and conv[8:] in self.snapshot_data.get("groups", {}):
-            self.open_conversation(f"group:{conv[8:]}")
+        current = resolve_group_action(data, conv)
+        if conv != current:
+            if current:
+                self.open_conversation(current)
+            else:
+                self.current_conv = None
+                self._pane = "list"
+                self.messages.hide()
+                self.empty_state.show()
+                self.worker.submit("set_ui", current_conv="")
+                self.update_header()
+                self._apply_responsive()
         self.page_settings.sync(data)
         if data.get("profile"):
             profile = dict(data["profile"])
@@ -930,7 +948,7 @@ class MainWindow(QMainWindow):
             self.worker.submit("group_join", group=key[5:])
             return
         if key.startswith("wait:"):
-            self.show_toast("已申请，等待对方同意")
+            self.show_toast("等待群主审批")
             return
         if self._search_mode:
             self._search_mode = False
@@ -1038,7 +1056,8 @@ class MainWindow(QMainWindow):
             return
         self.header_avatar.show()
         conv = self.current_conv
-        pending = conv.startswith(("invite:", "request:"))
+        item = group_action_item(self.snapshot_data, conv) if conv.startswith(("invite:", "request:", "joining:")) else None
+        pending = bool(item and conv.startswith(("invite:", "request:")))
         self.composer_bar.setVisible(not self._staged and conv.startswith(("dm:", "group:")))
         self.invite_bar.setVisible(pending)
         self.info_button.setEnabled(conv.startswith("dm:"))
@@ -1060,21 +1079,21 @@ class MainWindow(QMainWindow):
             self.chat_title.setText(name)
             self.chat_subtitle.setText("等待你同意")
             self.header_avatar.set_person(name, group=True)
-            self.invite_text.setText(invitations(self.snapshot_data).get(name, "邀请你加入"))
+            self.invite_text.setText(invite_note(item) if item else "邀请已失效")
             self.invite_ok.setText("同意")
             self.invite_no.show()
         elif conv.startswith("request:"):
-            user, name = split_request(conv)
+            _, name = split_request(conv)
             self.chat_title.setText(name)
-            self.chat_subtitle.setText(f"{user} 申请加入")
+            self.chat_subtitle.setText("等待你以群主身份审批" if item else "申请已处理")
             self.header_avatar.set_person(name, group=True)
-            self.invite_text.setText(f"同意 {user} 加入 {name}")
-            self.invite_ok.setText("同意")
+            self.invite_text.setText(request_note(item) if item else "")
+            self.invite_ok.setText("确认" if item and item.get("confirm") else "同意")
             self.invite_no.show()
         elif conv.startswith("joining:"):
             name = conv[8:]
             self.chat_title.setText(name)
-            self.chat_subtitle.setText("正在加入")
+            self.chat_subtitle.setText(waiting_note(item) if item else "正在同步入群进度")
             self.header_avatar.set_person(name, group=True)
         else:
             name = conv[6:] if conv.startswith("group:") else conv
@@ -1085,20 +1104,26 @@ class MainWindow(QMainWindow):
         self._sync_typing_visibility()
 
     def _invite_accept(self) -> None:
-        conv = self.current_conv or ""
-        if conv.startswith("invite:"):
-            self.worker.submit("group_respond", group=conv[7:], accept=True)
-        elif conv.startswith("request:"):
-            user, group = split_request(conv)
-            self.worker.submit("group_approve", group=group, username=user, accept=True)
+        self._answer_invitation(True)
 
     def _invite_reject(self) -> None:
+        self._answer_invitation(False)
+
+    def _answer_invitation(self, accept: bool) -> None:
         conv = self.current_conv or ""
+        if not conv.startswith(("invite:", "request:")):
+            return
+        item = group_action_item(self.snapshot_data, conv)
+        if not item or not item.get("invite_id"):
+            self.show_toast("邀请已失效，请更新服务并刷新邀请", error=True)
+            return
+        group, token = item["group"], item["invite_id"]
         if conv.startswith("invite:"):
-            self.worker.submit("group_respond", group=conv[7:], accept=False)
-        elif conv.startswith("request:"):
-            user, group = split_request(conv)
-            self.worker.submit("group_deny", group=group, username=user)
+            self.worker.submit("group_respond", group=group, accept=accept, invite_id=token)
+        elif accept:
+            self.worker.submit("group_approve", group=group, username=item["username"], accept=True, invite_id=token)
+        else:
+            self.worker.submit("group_deny", group=group, username=item["username"], invite_id=token)
 
     def _open_known_group(self, name: str) -> None:
         self._show_page(0)
@@ -1462,6 +1487,37 @@ class MainWindow(QMainWindow):
             return
         self.worker.submit("create_group", name=name, members=members)
 
+    def _invite_friend(self, group: str) -> None:
+        from PySide6.QtWidgets import QMessageBox
+
+        members = set(self.snapshot_data.get("groups", {}).get(group, []))
+        if self.username not in members:
+            self.show_toast("请先加入此群", error=True)
+            return
+        if len(members) >= MAX_GROUP_MEMBERS:
+            self.show_toast("群人数已满")
+            return
+        busy = {i["username"] for key in ("group_outgoing", "group_requests")
+                for i in self.snapshot_data.get(key) or [] if i["group"] == group}
+        people = [p for p in self.known_people() if p["name"] not in members | busy]
+        if not people:
+            self.show_toast("没有可邀请的好友")
+            return
+        picker = PeoplePicker(people, mode="invite", palette=self._palette, parent=self)
+        if picker.exec() != QDialog.DialogCode.Accepted or not picker.selected():
+            return
+        target = picker.selected()[0]
+        confirm = QMessageBox(self)
+        confirm.setWindowTitle("邀请好友入群")
+        confirm.setTextFormat(Qt.TextFormat.PlainText)
+        confirm.setText(f"邀请 {target} 加入「{group}」？")
+        confirm.setInformativeText("对方同意后才能加入。普通成员发出的邀请还需群主同意。")
+        send = confirm.addButton("发送邀请", QMessageBox.ButtonRole.AcceptRole)
+        confirm.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        confirm.exec()
+        if confirm.clickedButton() is send:
+            self.worker.submit("group_invite", group=group, username=target)
+
     def _pick_people(self, mode: str) -> list[str] | tuple[str, list[str]] | None:
         picker = PeoplePicker(self.known_people(), mode=mode, palette=self._palette, parent=self)
         if picker.exec() != QDialog.DialogCode.Accepted:
@@ -1585,7 +1641,7 @@ class MainWindow(QMainWindow):
                 self._fill_people()
             elif self._search_mode:
                 self._render_search()
-        elif action in {"group_respond", "group_approve", "group_join", "group_deny"} and isinstance(data, str):
+        elif action in {"group_invite", "group_respond", "group_approve", "group_join", "group_deny"} and isinstance(data, str):
             self.show_toast(data)
 
     def on_connection(self, connected: bool, text: str) -> None:
@@ -2120,15 +2176,18 @@ class MainWindow(QMainWindow):
 
         menu = QMenu(self)
         search = menu.addAction("搜索")
-        fingerprint = menu.addAction("身份指纹")
-        fingerprint.setEnabled(bool(self.current_conv and self.current_conv.startswith("dm:")))
+        conv = self.current_conv or ""
+        invite = menu.addAction("邀请好友") if conv.startswith("group:") else None
+        fingerprint = menu.addAction("身份指纹") if conv.startswith("dm:") else None
         pin = menu.addAction("置顶会话")
         mute = menu.addAction("静音")
         theme = menu.addAction(f"切换主题 · {THEME_LABELS.get(next_theme(self.theme), '')}")
         chosen = menu.exec(self.more_button.mapToGlobal(QPoint(0, self.more_button.height())))
         if chosen is search:
             self._focus_search()
-        elif chosen is fingerprint:
+        elif invite is not None and chosen is invite:
+            self._invite_friend(conv[6:])
+        elif fingerprint is not None and chosen is fingerprint:
             self.show_fingerprint()
         elif chosen is pin and self.current_conv:
             self._conv_menu(self.current_conv, "pin")

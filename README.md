@@ -2,9 +2,13 @@
 
 在 Windows 和 macOS 上直接打开的原生 Qt 聊天客户端。两台电脑可以连接同一个公网服务，分别注册、添加好友、私聊、发语音和文件、创建群聊。客户端不加载网页，也不需要安装 Python。
 
+**[下载交互代码树 · HTML](https://github.com/TomHaoZi/ECNUchat/releases/download/v0.9.9/ECNUchat-0.9.9-CodeTree.html)**　[按模块在线阅读](docs/code-tree/README.md)　[查看 HTML 文件](docs/code-tree/tree.html)
+
+打开下载的文件，点「群聊审批」看邀请流程，或按 Ctrl + K 搜索函数名和中文说明。点击函数可以直接查看源码。
+
 ![原生聊天窗口，使用虚构会话演示布局](docs/native/chat.png)
 
-[安装与账号说明](docs/desktop.md) · [构建和部署](docs/build-native.md) · [模块结构与依赖](docs/architecture.md) · [代码树与函数说明](docs/code-tree/README.md) · [登录页](docs/native/login.png) · [窄窗口](docs/native/compact.png)
+[安装与账号说明](docs/desktop.md) · [构建和部署](docs/build-native.md) · [模块结构与依赖](docs/architecture.md) · [登录页](docs/native/login.png) · [窄窗口](docs/native/compact.png)
 
 ## 第一次使用
 

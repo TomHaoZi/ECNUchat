@@ -717,7 +717,8 @@ def test_empty_group_invite_and_group_search() -> None:
     data["blocked"] = []
     data["rejected"] = []
     data["group_incoming"] = [
-        {"group": "夜谈", "username": "alice", "inviter": "bob", "kind": "invite", "status": "pending"}
+        {"group": "夜谈", "username": "alice", "inviter": "bob", "kind": "invite", "status": "pending",
+         "invite_id": "night-round", "owner_approved": True, "invitee_accepted": False}
     ]
     window = MainWindow(worker, data)
     window.show()
@@ -753,7 +754,7 @@ def test_empty_group_invite_and_group_search() -> None:
     qt.processEvents()
     action, payload = worker.commands[-1]
     assert action == "group_respond"
-    assert payload == {"group": "夜谈", "accept": True}
+    assert payload == {"group": "夜谈", "accept": True, "invite_id": "night-round"}
 
     window._show_page(1)
     qt.processEvents()
@@ -761,7 +762,7 @@ def test_empty_group_invite_and_group_search() -> None:
     assert agree is not None
     agree.click()
     qt.processEvents()
-    assert ("group_respond", {"group": "夜谈", "accept": True}) in worker.commands
+    assert ("group_respond", {"group": "夜谈", "accept": True, "invite_id": "night-round"}) in worker.commands
 
     window._show_page(0)
     window.search.setText("夜谈")
@@ -772,6 +773,34 @@ def test_empty_group_invite_and_group_search() -> None:
     assert [item.key for item in window.conversations._model.items] == ["invite:夜谈", "find:夜谈"]
     window._activate_key("find:夜谈")
     assert worker.commands[-1] == ("group_join", {"group": "夜谈"})
+    window.hide()
+    qt.processEvents()
+
+
+def test_pending_group_does_not_unlock_chat() -> None:
+    qt = app()
+    worker = FakeWorker()
+    row = {"group": "自习室", "username": "alice", "inviter": "bob", "owner": "zoe",
+           "kind": "invite", "invite_id": "round-1", "owner_approved": False, "invitee_accepted": False}
+    data = {**snapshot(), "group_incoming": [row]}
+    window = MainWindow(worker, data)
+    window.show()
+    window.open_conversation("invite:自习室")
+    assert "还需群主" in window.invite_text.text()
+    window.update_snapshot({**data, "group_incoming": [], "group_joining": [{**row, "invitee_accepted": True}]})
+    assert window.current_conv == "joining:自习室"
+    assert not window.composer_bar.isVisible() and not window.invite_bar.isVisible()
+    assert "等待群主审批" in window.chat_subtitle.text()
+    window.update_snapshot(snapshot())
+    assert window.current_conv is None
+    request = {**row, "group": "三人组", "username": "dave", "owner": "alice"}
+    window.update_snapshot({**snapshot(), "group_requests": [request]})
+    window.open_conversation("request:dave:三人组")
+    assert "bob 邀请 dave" in window.invite_text.text()
+    window.invite_ok.click()
+    assert worker.commands[-1] == ("group_approve", {
+        "group": "三人组", "username": "dave", "accept": True, "invite_id": "round-1",
+    })
     window.hide()
     qt.processEvents()
 

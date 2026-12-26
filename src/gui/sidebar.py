@@ -40,11 +40,48 @@ def conversation_title(snapshot: dict, conv: str) -> str:
     return conv
 
 
-def invitations(snapshot: dict) -> dict[str, str]:
-    return {
-        str(item["group"]): f"{item.get('inviter') or '好友'} 邀请你加入"
-        for item in snapshot.get("group_incoming") or [] if item.get("group")
-    }
+def invite_note(item: dict) -> str:
+    text = f"{item.get('inviter') or '好友'} 邀请你加入"
+    if item.get("owner_approved") is False:
+        return text + "，还需群主同意"
+    return text
+
+
+def request_note(item: dict) -> str:
+    target = item["username"]
+    if item.get("confirm"):
+        return f"{target} 已同意，请确认更新群名单"
+    if item.get("kind") == "request":
+        return f"{target} 申请加入"
+    progress = "对方已同意" if item.get("invitee_accepted") else "等待对方同意"
+    return f"{item['inviter']} 邀请 {target} 加入，{progress}"
+
+
+def waiting_note(item: dict) -> str:
+    if item.get("owner_approved"):
+        return "双方已同意，等待群主上线同步名单"
+    return "已申请，等待群主审批" if item.get("kind") == "request" else "已同意邀请，等待群主审批"
+
+
+def group_action_item(snapshot: dict, conv: str) -> dict | None:
+    """Resolve a pending row without treating it as a conversation with membership."""
+    prefix, _, group = conv.partition(":")
+    if prefix == "request":
+        user, group = split_request(conv)
+        rows = snapshot.get("group_requests") or []
+        return next((i for i in rows if i["group"] == group and i["username"] == user), None)
+    key = "group_incoming" if prefix == "invite" else "group_joining"
+    return next((i for i in snapshot.get(key) or [] if i["group"] == group), None)
+
+
+def resolve_group_action(snapshot: dict, conv: str) -> str:
+    """Keep waiting, show the admitted conversation or close a finished invitation."""
+    if not conv.startswith(("invite:", "joining:", "request:")) or group_action_item(snapshot, conv):
+        return conv
+    group = conversation_title(snapshot, conv)
+    if group in snapshot.get("groups", {}):
+        return f"group:{group}"
+    return f"joining:{group}" if group_action_item(snapshot, f"joining:{group}") else ""
 
 
 def _row(snapshot: dict, conv: str, text: str, ts: float = 0.0, **flags) -> ConvItem:
@@ -63,17 +100,18 @@ def conversation_items(snapshot: dict, current: str | None, unread: dict[str, in
     keys = set(recent) | set(threads)
     keys.update(f"group:{name}" for name in groups)
     keys.update(f"dm:{peer}" for peer in snapshot.get("sessions", {}) if peer not in peers)
-    notes = {f"invite:{name}": note for name, note in invitations(snapshot).items() if name not in groups}
+    notes = {f"invite:{item['group']}": invite_note(item) for item in snapshot.get("group_incoming") or []
+             if item.get("group") and item["group"] not in groups}
     for item in snapshot.get("group_joining") or []:
         name = item.get("group")
         if name and name not in groups:
-            notes[f"joining:{name}"] = "正在加入"
+            notes[f"joining:{name}"] = waiting_note(item)
     for item in snapshot.get("group_requests") or []:
         name, user = item.get("group"), item.get("username")
         if name and user:
-            notes[f"request:{user}:{name}"] = f"{user} 申请加入"
+            notes[f"request:{user}:{name}"] = request_note(item)
     keys.update(notes)
-    if current and not current.startswith(("find:", "wait:")):
+    if current and current.startswith(("group:", "dm:")):
         keys.add(current)
 
     def sort_key(key: str) -> tuple:
@@ -116,24 +154,32 @@ def search_items(snapshot: dict, query: str, people: list[dict], history: list[d
     for item in snapshot.get("group_incoming") or []:
         name, inviter = str(item.get("group") or ""), str(item.get("inviter") or "好友")
         if name and (needle in name.casefold() or needle in inviter.casefold()):
-            add(f"invite:{name}", f"{inviter} 邀请你加入")
+            add(f"invite:{name}", invite_note(item))
+    for item in snapshot.get("group_requests") or []:
+        name, user = item["group"], item["username"]
+        if needle in name.casefold() or needle in user.casefold():
+            add(f"request:{user}:{name}", request_note(item))
+    for item in snapshot.get("group_joining") or []:
+        name = item["group"]
+        if needle in name.casefold():
+            add(f"joining:{name}", waiting_note(item))
     for person in people:
         name = str(person.get("name") or "")
         if name and needle in name.casefold():
             add(f"dm:{name}", "联系人")
     for item in group_hits:
         name = str(item.get("name") or "")
-        if not name or needle not in name.casefold():
+        if not name or needle not in name.casefold() or f"joining:{name}" in found:
             continue
         relation = item.get("relation")
         if relation == "member":
             add(f"group:{name}", "群聊")
         elif relation == "invited":
-            add(f"invite:{name}", f"{item.get('inviter') or '好友'} 邀请你加入")
+            add(f"invite:{name}", invite_note(item))
         elif relation == "requested":
-            add(f"wait:{name}", "已申请，等待对方同意")
+            add(f"wait:{name}", waiting_note(item))
         elif relation == "joining":
-            add(f"joining:{name}", "正在加入")
+            add(f"joining:{name}", waiting_note(item))
         else:
             add(f"find:{name}", f"{item.get('via') or '好友'} 的群 · {item.get('size') or 0} 人 · 申请加入")
     return list(found.values())

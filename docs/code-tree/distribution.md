@@ -1,6 +1,6 @@
 # 构建、部署与开发脚本
 
-[全部目录](README.md) · 21 个文件，18 处函数定义
+[全部目录](README.md) · [交互版 HTML](https://github.com/TomHaoZi/ECNUchat/releases/download/v0.9.9/ECNUchat-0.9.9-CodeTree.html) · 21 个文件，18 处函数定义
 
 行号从 1 开始。匿名函数的行号后附列号，方便区分同一行的多个回调。
 
