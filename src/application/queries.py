@@ -39,6 +39,12 @@ def snapshot(engine: ChatEngine) -> dict[str, Any]:
         "connected": engine.connected,
         "online": sorted(engine.online_users),
         "groups": dict(engine.groups),
+        "group_titles": {name: item["title"] for name, item in engine.group_history.titles.items()},
+        "group_owners": {name: chain[0].signer for name, chain in engine.group_chain.items()
+                         if chain and name in engine.groups},
+        "archived_groups": {name: "已退出" if chain[-1].members else "已解散"
+                            for name, chain in engine.group_chain.items() if chain and name not in engine.groups},
+        "deleted_conversations": engine.store.deleted_conversations(),
         "conversation_privacy": privacy,
         "sessions": sessions,
         "threads": dict(engine.threads),

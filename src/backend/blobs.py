@@ -40,24 +40,7 @@ class BlobService:
             raise ProtocolError("文件编号无效")
         return value
 
-    async def on_blob_begin(self, ws: Any, username: str, msg: dict[str, Any]) -> None:
-        self._require_space()
-        blob_id = self._blob_id(msg.get("id"))
-        size = msg.get("size")
-        chunks = msg.get("chunks")
-        if (
-            isinstance(size, bool)
-            or not isinstance(size, int)
-            or isinstance(chunks, bool)
-            or not isinstance(chunks, int)
-        ):
-            raise ProtocolError("文件大小无效")
-        try:
-            expect = expected_chunks(size)
-        except AttachmentError as exc:
-            raise ProtocolError(exc.message)
-        if chunks != expect:
-            raise ProtocolError("分片数量不对")
+    def _recipients(self, msg: dict[str, Any]) -> list[str]:
         recipients = msg.get("recipients")
         if (
             not isinstance(recipients, list)
@@ -76,7 +59,30 @@ class BlobService:
             if not self.store.user_exists(name):
                 raise ProtocolError(f"收件人 {name} 未注册")
             clean.append(name)
-        clean = sorted(set(clean))
+        return sorted(set(clean))
+
+    async def on_blob_plan(self, ws: Any, username: str, msg: dict[str, Any]) -> None:
+        recipients = self._recipients(msg)
+        supported = self.store.supports_video_stream([username, *recipients])
+        await ws.send(dumps({"type": "blob_plan_ok", "video_stream_v1": supported}))
+
+    async def on_blob_begin(self, ws: Any, username: str, msg: dict[str, Any]) -> None:
+        self._require_space()
+        blob_id = self._blob_id(msg.get("id"))
+        size = msg.get("size")
+        chunks = msg.get("chunks")
+        if isinstance(chunks, bool) or not isinstance(chunks, int):
+            raise ProtocolError("文件大小无效")
+        streaming = msg.get("video_stream_v1") is True
+        try:
+            expect = expected_chunks(size, streaming=streaming)
+        except AttachmentError as exc:
+            raise ProtocolError(exc.message) from exc
+        if chunks != expect:
+            raise ProtocolError("分片数量不对")
+        clean = self._recipients(msg)
+        if streaming and not self.store.supports_video_stream([username, *clean]):
+            raise ProtocolError("收件端版本已变化，请重新选择视频发送")
         current = self.store.blob_get(blob_id)
         if current is not None:
             if (

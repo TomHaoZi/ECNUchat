@@ -163,6 +163,27 @@ class ConversationDelegate(ItemDelegate):
         painter.restore()
 
 
+CHAT_ACTIONS = {
+    "rename_group": "修改群名称",
+    "delete_chat": "删除本机聊天记录",
+    "leave_group": "退出群聊",
+    "dissolve_group": "解散群聊",
+}
+
+
+def add_chat_actions(menu: QMenu, key: str, exit_action: str) -> dict:
+    if not key.startswith(("dm:", "group:")):
+        return {}
+    actions = {}
+    if exit_action == "dissolve_group":
+        actions[menu.addAction(CHAT_ACTIONS["rename_group"])] = "rename_group"
+    menu.addSeparator()
+    for action in ("delete_chat", exit_action):
+        if action:
+            actions[menu.addAction(CHAT_ACTIONS[action])] = action
+    return actions
+
+
 class ConversationList(SidebarList):
     activated_key = Signal(str)
     context_key = Signal(str, object)
@@ -275,8 +296,11 @@ class ConversationList(SidebarList):
         menu = QMenu(self)
         pin = menu.addAction("取消置顶" if item.pinned else "置顶")
         mute = menu.addAction("取消静音" if item.muted else "静音")
+        actions = add_chat_actions(menu, item.key, item.exit_action)
         chosen = menu.exec(self.viewport().mapToGlobal(pos))
-        if chosen is pin:
+        if chosen in actions:
+            self.context_key.emit(item.key, actions[chosen])
+        elif chosen is pin:
             self.context_key.emit(item.key, "pin")
         elif chosen is mute:
             self.context_key.emit(item.key, "mute")
@@ -740,6 +764,8 @@ class MessageDelegate(ItemDelegate):
             name = "私密图片" if kind == "image" else "私密视频"
         action = {"video": "播放", "image": "查看"}.get(kind, "打开")
         detail = size if item.state in ("sending", "failed") else f"{size} · {action}"
+        if item.can_stream_video:
+            detail = f"{size} · 边收边播" if attachment.get("streamable", True) else f"{size} · 接收后播放"
         left = badge.right() + 10
         budget = max(1, int(rect.right() - left - 19))
         flags = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextSingleLine
@@ -995,7 +1021,7 @@ class MessageList(ItemList):
                 and att.get("media") == "video" and att.get("encrypted") and item.state != "sending"):
             return self.downloadRequested, item, "下载加密副本"
         if delegate.open_rects.get(row, QRect()).contains(point):
-            if att.get("media") != "voice" and item.state in ("sending", "failed"):
+            if not item.can_stream_video and att.get("media") != "voice" and item.state in ("sending", "failed"):
                 return None
             name = str(att.get("name") or "") if att.get("media") == "file" else ""
             return self.openRequested, item, f"<qt>{escape(name)}</qt>" if name else ""

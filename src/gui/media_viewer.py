@@ -5,13 +5,12 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtWidgets import (
-    QDialog, QFileDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget,
+    QDialog, QFileDialog, QLabel, QVBoxLayout, QWidget,
 )
 
-from src.attachments import discard_playback_file
 from src.gui.logic import ChatItem
 from src.gui.playback import VoicePlayback
 
@@ -45,14 +44,14 @@ class MediaViewer:
             return
         if attachment.get("encrypted"):
             file_id = str(attachment.get("file_id") or "")
-            if item.state == "sending" or not file_id:
+            if (item.state == "sending" and not item.can_stream_video) or not file_id:
                 self.show_toast("视频还在接收")
                 return
             if self.opening_video:
                 return
             self.opening_video = True
             self.submit(
-                "materialize_video",
+                "open_video_stream",
                 file_id=file_id,
                 title=str(attachment.get("name") or "视频"),
             )
@@ -137,68 +136,20 @@ class MediaViewer:
         dialog.exec()
         dialog.deleteLater()
 
-    def show_video(self, path: str, title: str, file_id: str = "") -> None:
+    def show_video(self, path: str, title: str, file_id: str = "", *, stream=None) -> None:
         try:
-            self._play(path, title, file_id)
-        except (ImportError, OSError, RuntimeError):
-            if file_id:
-                self.show_toast("此设备暂时无法在聊天内播放视频", error=True)
+            from src.gui.video_player import VideoDialog
+
+            export = (lambda: self._save_encrypted_copy(file_id, title)) if file_id else None
+            failure = VideoDialog(self.parent, title, stream=stream, path=path, export=export).run()
+        except (ImportError, OSError, RuntimeError, TypeError):
+            failure = "暂时无法打开视频播放器"
+        finally:
+            if stream is not None:
+                stream.close()
+            self.opening_video = False
+        if failure:
+            if file_id or not path:
+                self.show_toast(failure, error=True)
             else:
                 QDesktopServices.openUrl(QUrl.fromLocalFile(path))
-        finally:
-            self.opening_video = False
-            if file_id and not discard_playback_file(path, file_id):
-                # A Windows multimedia backend may release the file asynchronously.
-                QTimer.singleShot(500, lambda: discard_playback_file(path, file_id))
-
-    def _play(self, path: str, title: str, file_id: str) -> None:
-        from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
-        from PySide6.QtMultimediaWidgets import QVideoWidget
-
-        dialog = QDialog(self.parent)
-        dialog.setWindowTitle(title)
-        dialog.resize(960, 540)
-        layout = QVBoxLayout(dialog)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-        screen = QVideoWidget(dialog)
-        screen.setStyleSheet("background:#111111;")
-        screen.setMinimumSize(640, 360)
-        layout.addWidget(screen, 1)
-        if file_id:
-            bar = QWidget(dialog)
-            bar.setObjectName("composer")
-            bar_layout = QHBoxLayout(bar)
-            bar_layout.setContentsMargins(12, 8, 12, 8)
-            note = QLabel("本机缓存已加密。关闭播放器时会清理临时文件。")
-            note.setObjectName("caption")
-            save = QPushButton("下载加密副本")
-            save.setObjectName("saveEncrypted")
-            save.clicked.connect(lambda: self._save_encrypted_copy(file_id, title))
-            bar_layout.addWidget(note, 1)
-            bar_layout.addWidget(save)
-            layout.addWidget(bar)
-        player = QMediaPlayer(dialog)
-        audio = QAudioOutput(dialog)
-        player.setAudioOutput(audio)
-        player.setVideoOutput(screen)
-
-        def on_error(_code, text: str) -> None:
-            dialog.reject()
-            if text:
-                self.show_toast(text, error=True)
-            if not file_id:
-                QDesktopServices.openUrl(QUrl.fromLocalFile(path))
-
-        player.errorOccurred.connect(on_error)
-        try:
-            player.setSource(QUrl.fromLocalFile(path))
-            if player.error() == QMediaPlayer.Error.NoError:
-                player.play()
-                if player.error() == QMediaPlayer.Error.NoError:
-                    dialog.exec()
-        finally:
-            player.errorOccurred.disconnect(on_error)
-            player.stop()
-            player.setSource(QUrl())
-            dialog.deleteLater()

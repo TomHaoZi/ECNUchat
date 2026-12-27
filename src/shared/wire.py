@@ -22,6 +22,7 @@ BLOB_HEADER_LEN = 73
 MAX_GROUP_MEMBERS = 8
 # group_update also acknowledges an authenticated change for its author.
 PUSH_TYPES = frozenset({
+    "group_title",
     "envelope", "presence", "social_update", "moment_update", "group_invite", "group_join_ready",
 })
 PROTOCOL_TYPES = (
@@ -31,12 +32,16 @@ PROTOCOL_TYPES = (
     "upload_prekeys",
     "fetch_bundle",
     "envelope",
+    "blob_plan",
     "blob_begin",
     "blob_chunk",
     "blob_finish",
     "blob_fetch",
     "blob_done",
     "group_sync",
+    "group_rename",
+    "group_leave",
+    "group_dissolve",
     "error",
 )
 

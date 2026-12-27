@@ -27,7 +27,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from src.pio import read_at
 from src.shared.frames import (
     FILE_LIMIT_LABEL, FILE_PLAIN_CHUNK, GCM_TAG_LEN, MAX_FILE_BYTES,
-    AttachmentError, cipher_len, expected_chunks, plaintext_len,
+    AttachmentError, chunk_span, cipher_len, expected_chunks, plaintext_len,
 )
 from src.voice import format_duration, read_voice
 
@@ -56,11 +56,11 @@ class SealedFile:
     chunks: list[bytes]
 
 
-def new_file_meta(size: int, name: str, mime: str | None = None) -> FileMeta:
+def new_file_meta(size: int, name: str, mime: str | None = None, *, streaming: bool = False) -> FileMeta:
     """只生成钥匙和编号。摘要在上传时边读边算，避免先把整份视频加密一遍。"""
-    chunks_n = expected_chunks(size)
     safe_name = clean_name(name)
     safe_mime = mime if isinstance(mime, str) and _MIME_RE.fullmatch(mime) else guess_mime(safe_name)
+    chunks_n = expected_chunks(size, streaming=streaming and media_kind(safe_mime) == "video")
     return FileMeta(
         file_id=os.urandom(FILE_ID_LEN),
         key=os.urandom(FILE_KEY_LEN),
@@ -87,7 +87,7 @@ def encrypt_chunk(meta: FileMeta, index: int, piece: bytes) -> bytes:
 
 def read_plain_chunk(fd: int, meta: FileMeta, index: int) -> bytes:
     want = plaintext_len(meta.size, meta.chunks, index)
-    piece = read_at(fd, want, index * FILE_PLAIN_CHUNK)
+    piece = read_at(fd, want, index * chunk_span(meta.size, meta.chunks))
     if len(piece) != want:
         raise AttachmentError("文件读取中断")
     return piece
@@ -150,12 +150,14 @@ def seal_path(
     name: str,
     mime: str | None = None,
     on_plain: Callable[[int], None] | None = None,
+    *,
+    streaming: bool = False,
 ) -> FileMeta:
     """把文件或内存中的媒体分块加密到缓存，语音无需先写一份明文。"""
     if isinstance(src, Path) and not src.is_file():
         raise AttachmentError("文件不存在")
     size = len(src) if isinstance(src, bytes) else src.stat().st_size
-    meta = new_file_meta(size, name, mime)
+    meta = new_file_meta(size, name, mime, streaming=streaming)
     folder = cipher_root / meta.file_id.hex()
     folder.mkdir(parents=True)
 
@@ -370,13 +372,14 @@ def meta_from_dict(data: object) -> FileMeta:
     chunks = data.get("chunks")
     if isinstance(size, bool) or not isinstance(size, int) or isinstance(chunks, bool) or not isinstance(chunks, int):
         raise AttachmentError("文件大小无效")
-    if chunks != expected_chunks(size):
-        raise AttachmentError("分片数量不对")
     name = data.get("name")
     mime = data.get("mime")
     if not isinstance(name, str) or not isinstance(mime, str):
         raise AttachmentError("文件说明无效")
     safe_mime = mime if _MIME_RE.fullmatch(mime) else "application/octet-stream"
+    chunk_span(size, chunks)
+    if chunks != expected_chunks(size) and media_kind(safe_mime) != "video":
+        raise AttachmentError("仅视频可以使用小分片")
     return FileMeta(
         file_id=bytes.fromhex(file_id_hex),
         key=_b64d(data.get("key"), FILE_KEY_LEN, "文件钥匙"),

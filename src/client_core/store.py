@@ -284,6 +284,13 @@ class ClientStore:
         with self.conn:
             self.conn.execute("DELETE FROM incoming_files WHERE blob_id=?", (blob_id,))
 
+    def incoming_file_ids(self) -> list[str]:
+        return [row[0] for row in self.conn.execute("SELECT blob_id FROM incoming_files ORDER BY blob_id")]
+
+    def load_incoming_file(self, blob_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute("SELECT blob FROM incoming_files WHERE blob_id=?", (blob_id,)).fetchone()
+        return self._open_json(row[0]) if row else None
+
     def list_incoming_files(self) -> list[tuple[str, dict[str, Any]]]:
         rows = self.conn.execute(
             "SELECT blob_id, blob FROM incoming_files ORDER BY blob_id"
@@ -351,7 +358,54 @@ class ClientStore:
                 "INSERT OR REPLACE INTO incoming_files(blob_id, blob) VALUES(?, ?)", (blob_id, logged)
             )
 
+    def deleted_conversations(self) -> list[str]:
+        return [row[0] for row in self.conn.execute("SELECT conv FROM deleted_conversations")]
+
+    def delete_chat(self, conv: str, *, active_downloads: set[str]) -> None:
+        """Clear one transcript. Keep ratchets, threads, privacy, rosters and saved files."""
+        self._require_key()
+        if not conv.startswith(("dm:", "group:")) or not conv.partition(":")[2]:
+            raise ValueError("会话无效")
+        if self.conn.execute(
+            "SELECT 1 FROM message_status WHERE conv=? AND state='sending'", (conv,)
+        ).fetchone():
+            raise ValueError("还有消息正在发送，请稍后再删除")
+        pending = []
+        for blob_id, item in self.list_incoming_files():
+            group = item.get("group")
+            target = item.get("conv") or (f"group:{group}" if group else f"dm:{item.get('sender')}")
+            if target != conv:
+                continue
+            if not item.get("logged") and blob_id in active_downloads:
+                raise ValueError("还有文件正在接收，请稍后再删除")
+            # Retain only the acknowledgement, never redownload deleted history.
+            pending.append((self._seal_json({"discarded": True, "meta": {"id": blob_id}}), blob_id))
+        jobs = [(key,) for key, blob in self.conn.execute("SELECT local_id, blob FROM file_jobs")
+                if self._open_json(blob).get("conv") == conv]
+        unread = self.load_unread()
+        unread.pop(conv, None)
+        ui = {"unread": json.dumps(unread, ensure_ascii=False)}
+        for key in ("pins", "mutes", "hidden"):
+            values = json.loads(self.load_ui_value(key, "[]") or "[]")
+            # Legacy single-message hides include the raw body after the conversation ID.
+            if key == "hidden":
+                values = [v for v in values if not v.startswith(conv + "\n")]
+            else:
+                values = [v for v in values if v != conv]
+            ui[key] = json.dumps(values, ensure_ascii=False)
+        if self.load_ui_value("current_conv") == conv:
+            ui["current_conv"] = ""
+        with self.conn:
+            self.conn.execute("DELETE FROM history WHERE conv=?", (conv,))
+            self.conn.execute("DELETE FROM message_status WHERE conv=?", (conv,))
+            self.conn.executemany("DELETE FROM file_jobs WHERE local_id=?", jobs)
+            self.conn.executemany("UPDATE incoming_files SET blob=? WHERE blob_id=?", pending)
+            self.conn.executemany("INSERT OR REPLACE INTO ui_state(k,v) VALUES(?,?)", ui.items())
+            self.conn.execute("INSERT OR IGNORE INTO deleted_conversations(conv) VALUES(?)", (conv,))
+        self._previews.pop(conv, None)
+
     def _insert_history(self, conv: str, sender: str, body: str) -> None:
+        self.conn.execute("DELETE FROM deleted_conversations WHERE conv=?", (conv,))
         self._previews.pop(conv, None)
         self.conn.execute(
             "INSERT INTO history(conv, sender, body, ts) VALUES(?,?,?,?)",
@@ -475,6 +529,20 @@ class ClientStore:
             sql += " AND conv=?"
         rows = self.conn.execute(sql + " ORDER BY ts", (conv,) if conv is not None else ()).fetchall()
         return [(r[0], r[1], self._open_text(r[2], "status", r[1], r[0]), r[3], float(r[4])) for r in rows]
+
+    def save_group_title(self, name: str, record: dict) -> None:
+        sealed = self._seal_json({"name": name, "record": record})
+        with self.conn:
+            self.conn.execute("INSERT OR REPLACE INTO group_titles(group_name,record) VALUES(?,?)",
+                              (name, sealed))
+
+    def load_group_titles(self) -> dict[str, dict]:
+        titles = {}
+        for name, blob in self.conn.execute("SELECT group_name,record FROM group_titles"):
+            item = self._open_json(blob)
+            if item["name"] == name:
+                titles[name] = item["record"]
+        return titles
 
     def save_group_updates(self, states: list[GroupState]) -> None:
         """Commit only new verified epochs and the corresponding member list."""

@@ -16,12 +16,11 @@ from src.backend.devices import bind_device, prepare_devices
 from src.backend.schema import initialize
 from src.groups import GroupState
 from src.pio import BINARY, read_at, write_at
-from src.shared.frames import FILE_PLAIN_CHUNK, GCM_TAG_LEN, cipher_len
+from src.shared.frames import GCM_TAG_LEN, chunk_span, cipher_len
 from src.shared.wire import decode_group_state, encode_group_state
 from src.social import portrait_id
 
 _BLOB_ID = re.compile(r"^[0-9a-f]{32}$")
-_CHUNK_STRIDE = FILE_PLAIN_CHUNK + GCM_TAG_LEN
 
 
 class ServerStore:
@@ -246,8 +245,50 @@ class ServerStore:
             )
 
     def group_exists(self, name: str) -> bool:
-        row = self.conn.execute("SELECT 1 FROM groups WHERE name=?", (name,)).fetchone()
+        return bool(self.group_members(name))
+
+    def group_name_taken(self, name: str) -> bool:
+        # Keep the signed terminal state. Reusing this identifier would fork the chain.
+        row = self.conn.execute(
+            "SELECT 1 FROM groups WHERE name=? UNION ALL SELECT 1 FROM group_titles WHERE title=?",
+            (name, name),
+        ).fetchone()
         return row is not None
+
+    def group_title(self, name: str) -> dict | None:
+        row = self.conn.execute(
+            "SELECT title,version,signature FROM group_titles WHERE group_name=?", (name,)
+        ).fetchone()
+        return dict(title=row[0], version=row[1], signature=row[2]) if row else None
+
+    def group_title_versions(self, username: str) -> dict[str, int]:
+        return dict(self.conn.execute(
+            "SELECT t.group_name,t.version FROM group_titles t JOIN group_members m "
+            "ON t.group_name=m.group_name WHERE m.username=?", (username,),
+        ))
+
+    def rename_group(self, name: str, record: dict) -> None:
+        with self.conn:
+            old = self.group_title(name) or {"version": 0, "title": name}
+            if old == record:
+                return
+            if record["version"] != old["version"] + 1:
+                raise ValueError("群名已经更新，请同步后重试")
+            title = record["title"]
+            if title == old["title"] or (title != name and self.group_name_taken(title)):
+                raise ValueError("这个群名已被使用")
+            self.conn.execute(
+                "INSERT OR REPLACE INTO group_titles(group_name,title,version,signature) VALUES(?,?,?,?)",
+                (name, title, record["version"], record["signature"]),
+            )
+
+    def group_epochs(self, username: str) -> dict[str, int]:
+        rows = self.conn.execute(
+            """SELECT m.group_name, MAX(s.epoch) FROM group_members m JOIN group_states s
+               ON s.group_name=m.group_name WHERE m.username=? GROUP BY m.group_name""",
+            (username,),
+        )
+        return dict(rows)
 
     def group_members(self, name: str) -> list[str]:
         rows = self.conn.execute(
@@ -283,8 +324,27 @@ class ServerStore:
             )
             self._insert_group_state(state)
 
+    def commit_group_exit(self, state: GroupState) -> None:
+        with self.conn:
+            current = self.latest_group_state(state.name)
+            if not current or current.state_hash() != state.prev_hash:
+                raise ValueError("群成员已变化，请刷新后再试")
+            self._insert_group_state(state)
+            if state.members:
+                self.conn.execute(
+                    "DELETE FROM group_members WHERE group_name=? AND username=?",
+                    (state.name, state.signer),
+                )
+                self.conn.execute(
+                    "DELETE FROM group_invites WHERE group_name=? AND (username=? OR inviter=?)",
+                    (state.name, state.signer, state.signer),
+                )
+            else:
+                self.conn.execute("DELETE FROM group_members WHERE group_name=?", (state.name,))
+                self.conn.execute("DELETE FROM group_invites WHERE group_name=?", (state.name,))
+
     def list_group_names(self) -> list[str]:
-        rows = self.conn.execute("SELECT name FROM groups ORDER BY name").fetchall()
+        rows = self.conn.execute("SELECT DISTINCT group_name FROM group_members ORDER BY group_name").fetchall()
         return [str(row[0]) for row in rows]
 
     def start_group_invite(self, group: str, username: str, inviter: str) -> None:
@@ -374,9 +434,10 @@ class ServerStore:
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         rows = self.conn.execute(
             f"""SELECT i.group_name, i.username, i.inviter, i.kind, i.status, i.updated,
-                       i.invite_id, i.owner_approved, i.invitee_accepted, g.signer
+                       i.invite_id, i.owner_approved, i.invitee_accepted, g.signer, t.title
                   FROM group_invites AS i JOIN group_states AS g
                     ON g.group_name=i.group_name AND g.epoch=1
+                  LEFT JOIN group_titles AS t ON t.group_name=i.group_name
                   {where} ORDER BY i.updated DESC""",
             args,
         ).fetchall()
@@ -386,6 +447,7 @@ class ServerStore:
                 "kind": str(row[3]), "status": str(row[4]), "updated": float(row[5]),
                 "invite_id": str(row[6]), "owner_approved": bool(row[7]),
                 "invitee_accepted": bool(row[8]), "owner": str(row[9]),
+                "display_name": row[10] or str(row[0]),
             }
             for row in rows
         ]
@@ -409,8 +471,10 @@ class ServerStore:
         friends = set(self.friend_names(viewer))
         found: list[dict[str, Any]] = []
         for name in self.list_group_names():
-            if needle not in name.lower():
+            title = (self.group_title(name) or {}).get("title", name)
+            if needle not in name.lower() and needle not in title.lower():
                 continue
+            before = len(found)
             members = self.group_members(name)
             invite = self.get_group_invite(name, viewer)
             if viewer in members:
@@ -445,9 +509,25 @@ class ServerStore:
                             "via": overlap[0],
                         }
                     )
+            if len(found) > before:
+                found[-1]["display_name"] = title
             if len(found) >= 30:
                 break
         return found
+
+    def set_video_stream_support(self, username: str, supported: bool) -> None:
+        # The last authenticated client determines the format, even while offline/hidden.
+        with self.conn:
+            self.conn.execute(
+                "INSERT OR IGNORE INTO video_stream_clients(username) VALUES(?)"
+                if supported else "DELETE FROM video_stream_clients WHERE username=?",
+                (username,),
+            )
+
+    def supports_video_stream(self, users: list[str]) -> bool:
+        return bool(users) and all(self.conn.execute(
+            "SELECT 1 FROM video_stream_clients WHERE username=?", (user,)
+        ).fetchone() for user in users)
 
     def blob_get(self, blob_id: str) -> dict[str, Any] | None:
         row = self.conn.execute(
@@ -493,12 +573,16 @@ class ServerStore:
 
     def blob_put_chunk(self, blob_id: str, index: int, data: bytes) -> None:
         """密文写到数据库旁边的文件。SQLite 只记序号，避免把大视频塞进 WAL。"""
+        meta = self.conn.execute("SELECT size, chunks FROM blobs WHERE id=?", (blob_id,)).fetchone()
+        if not meta or not 0 <= index < meta[1]:
+            raise ValueError("文件或分片编号无效")
+        stride = chunk_span(*meta) + GCM_TAG_LEN
         directory = self._blob_dir(blob_id)
         directory.mkdir(parents=True, exist_ok=True)
         target = directory / "data"
         fd = os.open(target, os.O_CREAT | os.O_RDWR | BINARY, 0o600)
         try:
-            write_at(fd, data, index * _CHUNK_STRIDE)
+            write_at(fd, data, index * stride)
         finally:
             os.close(fd)
         with self.conn:
@@ -530,7 +614,7 @@ class ServerStore:
             if length and path.is_file():
                 fd = os.open(path, os.O_RDONLY | BINARY)
                 try:
-                    data = read_at(fd, length, index * _CHUNK_STRIDE)
+                    data = read_at(fd, length, index * (chunk_span(*meta) + GCM_TAG_LEN))
                 finally:
                     os.close(fd)
                 if len(data) == length:

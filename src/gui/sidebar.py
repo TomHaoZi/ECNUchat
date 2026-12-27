@@ -21,6 +21,15 @@ class ConvItem:
     kind: str = "dm"
     clock: str = ""
     avatar: str = ""
+    exit_action: str = ""
+
+
+def exit_action(snapshot: dict, conv: str) -> str:
+    if conv.startswith("group:"):
+        owner = snapshot.get("group_owners", {}).get(conv[6:])
+        if owner:
+            return "dissolve_group" if owner == snapshot.get("username") else "leave_group"
+    return ""
 
 
 def split_request(conv: str) -> tuple[str, str]:
@@ -33,10 +42,13 @@ def conversation_title(snapshot: dict, conv: str) -> str:
         peer, thread = split_dm_conv(conv)
         info = (snapshot.get("threads") or {}).get(conv) or {}
         return str(info.get("title") or peer) if thread else peer
-    if conv.startswith("request:"):
-        return split_request(conv)[1]
-    if conv.startswith(("invite:", "joining:", "find:", "wait:", "group:")):
-        return conv.partition(":")[2]
+    if conv.startswith(("request:", "invite:", "joining:", "find:", "wait:", "group:")):
+        group = split_request(conv)[1] if conv.startswith("request:") else conv.partition(":")[2]
+        if conv.startswith(("invite:", "request:", "joining:")):
+            item = group_action_item(snapshot, conv)
+            if item and item.get("display_name") and group not in snapshot.get("groups", {}):
+                return item["display_name"]
+        return snapshot.get("group_titles", {}).get(group, group)
     return conv
 
 
@@ -78,7 +90,7 @@ def resolve_group_action(snapshot: dict, conv: str) -> str:
     """Keep waiting, show the admitted conversation or close a finished invitation."""
     if not conv.startswith(("invite:", "joining:", "request:")) or group_action_item(snapshot, conv):
         return conv
-    group = conversation_title(snapshot, conv)
+    group = split_request(conv)[1] if conv.startswith("request:") else conv.partition(":")[2]
     if group in snapshot.get("groups", {}):
         return f"group:{group}"
     return f"joining:{group}" if group_action_item(snapshot, f"joining:{group}") else ""
@@ -87,6 +99,7 @@ def resolve_group_action(snapshot: dict, conv: str) -> str:
 def _row(snapshot: dict, conv: str, text: str, ts: float = 0.0, **flags) -> ConvItem:
     return ConvItem(
         key=conv, title=conversation_title(snapshot, conv), preview=text, ts=ts, clock=list_clock(ts),
+        exit_action=exit_action(snapshot, conv),
         kind="dm" if conv.startswith("dm:") else "group", **flags,
     )
 
@@ -100,6 +113,7 @@ def conversation_items(snapshot: dict, current: str | None, unread: dict[str, in
     keys = set(recent) | set(threads)
     keys.update(f"group:{name}" for name in groups)
     keys.update(f"dm:{peer}" for peer in snapshot.get("sessions", {}) if peer not in peers)
+    keys.difference_update(set(snapshot.get("deleted_conversations", ())) - recent.keys())
     notes = {f"invite:{item['group']}": invite_note(item) for item in snapshot.get("group_incoming") or []
              if item.get("group") and item["group"] not in groups}
     for item in snapshot.get("group_joining") or []:
@@ -125,6 +139,9 @@ def conversation_items(snapshot: dict, current: str | None, unread: dict[str, in
         row = recent.get(conv, {})
         dm = conv.startswith("dm:")
         preview = str(row.get("body") or notes.get(conv) or ("" if dm else "还没有消息"))
+        archive = snapshot.get("archived_groups", {}).get(conv[6:]) if conv.startswith("group:") else None
+        if archive:
+            preview = f"{archive} · 仅本机记录"
         rows.append(_row(
             snapshot, conv, "私密会话" if privacy.get(conv) == "high" else preview,
             float(row.get("ts") or 0), online=dm and split_dm_conv(conv)[0] in online,
@@ -149,7 +166,7 @@ def search_items(snapshot: dict, query: str, people: list[dict], history: list[d
         if privacy.get(key) != "high":
             add(key, str(row.get("body") or ""), float(row.get("ts") or 0))
     for name in snapshot.get("groups") or {}:
-        if needle in name.casefold():
+        if needle in name.casefold() or needle in conversation_title(snapshot, f"group:{name}").casefold():
             add(f"group:{name}", "群聊")
     for item in snapshot.get("group_incoming") or []:
         name, inviter = str(item.get("group") or ""), str(item.get("inviter") or "好友")
@@ -169,7 +186,8 @@ def search_items(snapshot: dict, query: str, people: list[dict], history: list[d
             add(f"dm:{name}", "联系人")
     for item in group_hits:
         name = str(item.get("name") or "")
-        if not name or needle not in name.casefold() or f"joining:{name}" in found:
+        title = str(item.get("display_name") or name)
+        if not name or not any(needle in s.casefold() for s in (name, title)) or f"joining:{name}" in found:
             continue
         relation = item.get("relation")
         if relation == "member":
@@ -182,4 +200,9 @@ def search_items(snapshot: dict, query: str, people: list[dict], history: list[d
             add(f"joining:{name}", waiting_note(item))
         else:
             add(f"find:{name}", f"{item.get('via') or '好友'} 的群 · {item.get('size') or 0} 人 · 申请加入")
+        if relation != "member":
+            for prefix in ("invite", "wait", "joining", "find"):
+                hit = found.get(f"{prefix}:{name}")
+                if hit:
+                    hit.title = title
     return list(found.values())

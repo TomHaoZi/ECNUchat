@@ -15,6 +15,15 @@ def initialize(conn: sqlite3.Connection) -> None:
             pq_pub BLOB,
             pq_sig BLOB
         );
+        CREATE TABLE IF NOT EXISTS group_titles (
+            group_name TEXT PRIMARY KEY,
+            title TEXT NOT NULL UNIQUE,
+            version INTEGER NOT NULL,
+            signature TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS video_stream_clients (
+            username TEXT PRIMARY KEY
+        );
         CREATE TABLE IF NOT EXISTS signed_prekeys (
             username TEXT PRIMARY KEY,
             spk_pub BLOB NOT NULL,

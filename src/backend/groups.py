@@ -10,6 +10,7 @@ from src.groups import (
     GroupState,
     GroupStateError,
     verify_group_state_sig,
+    verify_group_title,
     verify_state_transition,
 )
 from src.shared.wire import (
@@ -44,8 +45,8 @@ class GroupService:
     async def on_group_create(self, ws: Any, username: str, msg: dict[str, Any]) -> None:
         state = _requested_state(msg)
         name = state.name
-        if self.store.group_exists(name):
-            raise ProtocolError("群名已存在")
+        if self.store.group_name_taken(name):
+            raise ProtocolError("群名已存在或已被解散，请换一个群名")
         if state.signer != username or tuple(state.members) != (username,):
             raise ProtocolError("创世状态只能有创建者本人，其他人要等对方同意")
         invites = self._clean_invites(username, msg.get("invites"))
@@ -106,6 +107,48 @@ class GroupService:
         await self._publish_state(state)
         log.info("group_add name=%s member=%s epoch=%s", name, newbie, state.epoch)
 
+    async def on_group_rename(self, ws: Any, username: str, msg: dict[str, Any]) -> None:
+        name, members = self._member_group(username, msg)
+        if username != self.store.group_owner(name):
+            raise ProtocolError("只有群主可以修改群名")
+        record = msg.get("record")
+        genesis = self.store.load_group_states(name)[0]
+        try:
+            verify_group_title(self.store.get_user(username)[0], genesis, record)
+            self.store.rename_group(name, record)
+        except (GroupStateError, ValueError) as exc:
+            raise ProtocolError(str(exc)) from exc
+        update = {"group": name, "record": record}
+        await self._fanout_control([user for user in members if user != username],
+                                   dumps({"type": "group_title", **update}))
+        await ws.send(dumps({"type": "group_renamed", **update}))
+        for invite in self.store.list_group_invites(group=name):
+            await self._push_group_invite(name, invite["username"])
+
+    async def on_group_exit(self, ws: Any, username: str, msg: dict[str, Any]) -> None:
+        name, members = self._member_group(username, msg)
+        state = _requested_state(msg)
+        previous = self.store.latest_group_state(name)
+        owner = self.store.group_owner(name)
+        dissolve = msg["type"] == "group_dissolve"
+        if previous is None or state.name != name or state.signer != username:
+            raise ProtocolError("退群签署者或群名不匹配")
+        if dissolve != (username == owner) or dissolve != (not state.members):
+            raise ProtocolError("仅群主可解散群聊，普通成员可退出群聊")
+        if username in state.members:
+            raise ProtocolError("退群名单无效")
+        try:
+            verify_state_transition(previous, state, owner=owner)
+            verify_group_state_sig(state, self.store.get_user(username)[0])
+            invites = self.store.list_group_invites(group=name)
+            self.store.commit_group_exit(state)
+        except (GroupStateError, ValueError) as exc:
+            raise ProtocolError(str(exc)) from exc
+        # The prior audience includes the signer, who needs the acknowledgement.
+        await self._publish_state(state, audience=members)
+        affected = {i["username"] for i in invites if dissolve or i["inviter"] == username}
+        await self._fanout_control(sorted(affected), dumps({"type": "group_invite", "group": name}))
+
     def _clean_invites(self, username: str, raw: Any) -> list[str]:
         if raw is None:
             return []
@@ -127,9 +170,9 @@ class GroupService:
             cleaned.append(item)
         return cleaned
 
-    async def _publish_state(self, state: GroupState) -> None:
+    async def _publish_state(self, state: GroupState, *, audience: list[str] | None = None) -> None:
         members = list(state.members)
-        await self._fanout_control(members, dumps({
+        await self._fanout_control(members if audience is None else audience, dumps({
             "type": "group_update", "group": state.name,
             "members": members, "state": encode_group_state(state),
         }))
@@ -302,14 +345,21 @@ class GroupService:
         )
 
     async def on_group_sync(self, ws: Any, username: str, msg: dict[str, Any]) -> None:
-        name, _ = self._member_group(username, msg)
+        name = msg.get("group", "")
+        validate_group_name(name)
         states = self.store.load_group_states(name)
+        # An offline member may have missed the exit. Never reveal subsequent changes.
+        last = next((s for s in reversed(states) if username in s.members), None)
+        if last is None:
+            raise ProtocolError("你不在这个群里")
+        states = states[:last.epoch + 1]
         await ws.send(
             dumps(
                 {
                     "type": "group_states",
                     "group": name,
                     "states": [encode_group_state(s) for s in states],
+                    "title_record": self.store.group_title(name) if username in states[-1].members else None,
                 }
             )
         )

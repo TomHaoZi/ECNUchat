@@ -41,14 +41,14 @@ from src.gui.moments import MomentBoard
 from src.attachments import MAX_FILE_BYTES, format_size, guess_mime, media_kind
 from src.client_core.conversations import latest_thread, split_dm_conv
 from src.shared.wire import MAX_GROUP_MEMBERS, ProtocolError, validate_group_name
-from src.gui.chat_view import ConversationList, MessageList, group_flags
+from src.gui.chat_view import CHAT_ACTIONS, ConversationList, MessageList, add_chat_actions, group_flags
 from src.gui.icons import icon
 from src.gui.attachment_ui import AttachmentPanel, choose_attachment
 from src.gui.people import ContactBook, PeoplePicker, build_directory, people_from_snapshot
 from src.gui.engine_worker import EngineWorker
 from src.gui.sidebar import (
     conversation_items, conversation_title, group_action_item, invite_note, request_note,
-    resolve_group_action, search_items, split_request, waiting_note,
+    exit_action, resolve_group_action, search_items, split_request, waiting_note,
 )
 from src.gui.history import history_items, message_item
 from src.gui.logic import (
@@ -147,6 +147,7 @@ class MainWindow(QMainWindow):
         self.bubbles: dict[str, MessageBubble] = {}
         self._sending_ids: set[str] = set()
         self._receiving_ids: set[str] = set()
+        self._live_files: dict[str, dict[str, Any]] = {}
         self.theme = str(initial.get("theme", "telegram_light"))
         if self.theme not in PALETTES:
             self.theme = "telegram"
@@ -849,7 +850,7 @@ class MainWindow(QMainWindow):
 
     def update_snapshot(self, data: dict[str, Any]) -> None:
         changed = any(data.get(key) != self.snapshot_data.get(key) for key in
-                      ("groups", "group_incoming", "group_joining", "group_requests"))
+                      ("groups", "group_titles", "group_incoming", "group_joining", "group_requests"))
         self.snapshot_data = data
         query = self.search.text().strip()
         if changed and query:
@@ -898,7 +899,15 @@ class MainWindow(QMainWindow):
         self._refresh_badges()
 
     def rebuild_conversations(self) -> None:
-        items = conversation_items(self.snapshot_data, self.current_conv, self.unread, self._pins, self._mutes)
+        snapshot = self.snapshot_data
+        if self._live_files:
+            recent = list(snapshot.get("recent") or [])
+            for live in self._live_files.values():
+                media = live["attachment"].get("media")
+                preview = "正在接收视频" if media == "video" else "正在接收文件"
+                recent.append({"conv": live["conv"], "body": preview, "ts": live["ts"]})
+            snapshot = {**snapshot, "recent": recent}
+        items = conversation_items(snapshot, self.current_conv, self.unread, self._pins, self._mutes)
         self.conversations.set_items(items, self.current_conv)
 
     def known_people(self) -> list[dict]:
@@ -908,7 +917,7 @@ class MainWindow(QMainWindow):
     def rebuild_contacts(self) -> None:
         query = self.search.text().strip() if self.page_contacts.isVisible() else ""
         groups = sorted(str(name) for name in self.snapshot_data.get("groups", {}))
-        self.contacts.set_entries(build_directory(self.known_people(), groups, query))
+        self.contacts.set_entries(build_directory(self.known_people(), groups, query, self.snapshot_data.get("group_titles")))
         if query:
             self.contacts.empty.setText("没有匹配的联系人")
         else:
@@ -1038,6 +1047,12 @@ class MainWindow(QMainWindow):
         finally:
             self._in_open = False
 
+    def _archive_status(self) -> str:
+        conv = self.current_conv or ""
+        if conv.startswith("group:"):
+            return self.snapshot_data.get("archived_groups", {}).get(conv[6:], "")
+        return ""
+
     def update_header(self) -> None:
         self.header.setVisible(bool(self.current_conv))
         level = (self.snapshot_data.get("conversation_privacy") or {}).get(self.current_conv, "low")
@@ -1058,7 +1073,14 @@ class MainWindow(QMainWindow):
         conv = self.current_conv
         item = group_action_item(self.snapshot_data, conv) if conv.startswith(("invite:", "request:", "joining:")) else None
         pending = bool(item and conv.startswith(("invite:", "request:")))
-        self.composer_bar.setVisible(not self._staged and conv.startswith(("dm:", "group:")))
+        archive = self._archive_status()
+        if archive:
+            if self._voice_active:
+                self._cancel_voice()
+            self._clear_staged()
+            self.reply_bar.clear_reply()
+            self.emoji_panel.hide()
+        self.composer_bar.setVisible(not archive and not self._staged and conv.startswith(("dm:", "group:")))
         self.invite_bar.setVisible(pending)
         self.info_button.setEnabled(conv.startswith("dm:"))
         self.info_button.setVisible(conv.startswith("dm:"))
@@ -1076,31 +1098,31 @@ class MainWindow(QMainWindow):
             self.header_avatar.set_person(peer, online=online)
         elif conv.startswith("invite:"):
             name = conv[7:]
-            self.chat_title.setText(name)
+            self.chat_title.setText(self.conv_title(conv))
             self.chat_subtitle.setText("等待你同意")
-            self.header_avatar.set_person(name, group=True)
+            self.header_avatar.set_person(self.conv_title(conv), group=True)
             self.invite_text.setText(invite_note(item) if item else "邀请已失效")
             self.invite_ok.setText("同意")
             self.invite_no.show()
         elif conv.startswith("request:"):
             _, name = split_request(conv)
-            self.chat_title.setText(name)
+            self.chat_title.setText(self.conv_title(conv))
             self.chat_subtitle.setText("等待你以群主身份审批" if item else "申请已处理")
-            self.header_avatar.set_person(name, group=True)
+            self.header_avatar.set_person(self.conv_title(conv), group=True)
             self.invite_text.setText(request_note(item) if item else "")
             self.invite_ok.setText("确认" if item and item.get("confirm") else "同意")
             self.invite_no.show()
         elif conv.startswith("joining:"):
             name = conv[8:]
-            self.chat_title.setText(name)
+            self.chat_title.setText(self.conv_title(conv))
             self.chat_subtitle.setText(waiting_note(item) if item else "正在同步入群进度")
-            self.header_avatar.set_person(name, group=True)
+            self.header_avatar.set_person(self.conv_title(conv), group=True)
         else:
             name = conv[6:] if conv.startswith("group:") else conv
             members = self.snapshot_data.get("groups", {}).get(name, [])
-            self.chat_title.setText(name)
-            self.chat_subtitle.setText(f"{len(members)} 位成员")
-            self.header_avatar.set_person(name, group=True)
+            self.chat_title.setText(self.conv_title(conv))
+            self.chat_subtitle.setText(f"{archive} · 仅查看本机记录" if archive else f"{len(members)} 位成员")
+            self.header_avatar.set_person(self.conv_title(conv), group=True)
         self._sync_typing_visibility()
 
     def _invite_accept(self) -> None:
@@ -1144,6 +1166,11 @@ class MainWindow(QMainWindow):
             for item in items if item.local_id
         }
         self.messages.set_messages(items)
+        for token, live in self._live_files.items():
+            if live["conv"] == conv:
+                self._upsert_incoming_file(token, live["sender"], live["attachment"], "sending", create=True)
+                if "progress" in live:
+                    self.on_file_progress(token, *live["progress"])
         self.empty_state.setVisible(False)
         self.messages.setVisible(True)
         self._pending_new = 0
@@ -1258,6 +1285,9 @@ class MainWindow(QMainWindow):
         self.worker.submit(action, local_id=local_id, **payload)
 
     def send_current(self) -> None:
+        if self._archive_status():
+            self.show_toast("群聊已结束，只能查看记录")
+            return
         if not self._connected:
             self.show_toast("连接恢复后再发送，草稿已保留")
             return
@@ -1305,6 +1335,8 @@ class MainWindow(QMainWindow):
             self.show_toast(f"发送失败：{error}", error=True)
 
     def on_file_progress(self, local_id: str, done: int, total: int) -> None:
+        if local_id in self._live_files:
+            self._live_files[local_id]["progress"] = (done, total)
         bubble = self.bubbles.get(local_id)
         if bubble is None or total <= 0:
             return
@@ -1323,6 +1355,7 @@ class MainWindow(QMainWindow):
             self._receiving_ids.add(local_id)
         elif local_id:
             self._receiving_ids.discard(local_id)
+            self._live_files.pop(local_id, None)
         if item.get("kind") == "file_abort":
             self._drop_live_file(local_id)
             return
@@ -1349,6 +1382,8 @@ class MainWindow(QMainWindow):
             body = str(item.get("text") or "")
         kind = "error" if item.get("error") else str(item.get("kind") or "chat")
         if kind == "file_progress":
+            if conv and attachment and local_id:
+                self._live_files[local_id] = dict(conv=conv, sender=sender, attachment=attachment, ts=time.time())
             if conv and conv == self.current_conv and attachment and local_id:
                 self._upsert_incoming_file(local_id, sender, attachment, "sending", create=True)
             return
@@ -1510,7 +1545,7 @@ class MainWindow(QMainWindow):
         confirm = QMessageBox(self)
         confirm.setWindowTitle("邀请好友入群")
         confirm.setTextFormat(Qt.TextFormat.PlainText)
-        confirm.setText(f"邀请 {target} 加入「{group}」？")
+        confirm.setText(f"邀请 {target} 加入「{self.conv_title('group:' + group)}」？")
         confirm.setInformativeText("对方同意后才能加入。普通成员发出的邀请还需群主同意。")
         send = confirm.addButton("发送邀请", QMessageBox.ButtonRole.AcceptRole)
         confirm.addButton("取消", QMessageBox.ButtonRole.RejectRole)
@@ -1586,14 +1621,20 @@ class MainWindow(QMainWindow):
             self.voice_player.accept(data)
             return
         if not ok:
-            if action == "materialize_video":
+            if action == "open_video_stream":
                 self.viewer.opening_video = False
             self.show_toast(str(data), error=True)
             return
-        if action == "materialize_video" and isinstance(data, dict):
+        if action == "delete_chat" and isinstance(data, dict):
+            self._forget_chat(data["conv"])
+            self.show_toast(data["note"])
+            return
+        if action in {"leave_group", "dissolve_group", "rename_group"}:
+            self.show_toast(str(data))
+            return
+        if action == "open_video_stream" and isinstance(data, dict):
             self.viewer.show_video(
-                str(data.get("path") or ""),
-                str(data.get("title") or "视频"),
+                "", str(data.get("title") or "视频"), stream=data["stream"],
                 file_id=str(data.get("file_id") or ""),
             )
             return
@@ -1645,6 +1686,11 @@ class MainWindow(QMainWindow):
             self.show_toast(data)
 
     def on_connection(self, connected: bool, text: str) -> None:
+        if not connected:
+            for local_id in self._live_files:
+                self._drop_live_file(local_id)
+            self._live_files.clear()
+            self._receiving_ids.clear()
         was_connected = self._connected
         self._connected = connected
         self.portraits.set_online(connected)
@@ -1719,6 +1765,8 @@ class MainWindow(QMainWindow):
             self._end_recording()
 
     def _voice_blocked_reason(self) -> str | None:
+        if self._archive_status():
+            return "群聊已结束，只能查看记录"
         if not self._connected:
             return "未连接，暂时不能发送语音"
         if not self.current_conv:
@@ -1905,6 +1953,9 @@ class MainWindow(QMainWindow):
             self._stage_path(chosen[0])
 
     def _stage_path(self, path: str) -> None:
+        if self._archive_status():
+            self.show_toast("群聊已结束，只能查看记录")
+            return
         if not self.current_conv or not self.current_conv.startswith(("dm:", "group:")):
             self.show_toast("先选择一个聊天")
             return
@@ -2177,13 +2228,16 @@ class MainWindow(QMainWindow):
         menu = QMenu(self)
         search = menu.addAction("搜索")
         conv = self.current_conv or ""
-        invite = menu.addAction("邀请好友") if conv.startswith("group:") else None
+        invite = menu.addAction("邀请好友") if conv.startswith("group:") and not self._archive_status() else None
         fingerprint = menu.addAction("身份指纹") if conv.startswith("dm:") else None
         pin = menu.addAction("置顶会话")
         mute = menu.addAction("静音")
         theme = menu.addAction(f"切换主题 · {THEME_LABELS.get(next_theme(self.theme), '')}")
+        actions = add_chat_actions(menu, conv, exit_action(self.snapshot_data, conv))
         chosen = menu.exec(self.more_button.mapToGlobal(QPoint(0, self.more_button.height())))
-        if chosen is search:
+        if chosen in actions:
+            self._conv_menu(conv, actions[chosen])
+        elif chosen is search:
             self._focus_search()
         elif invite is not None and chosen is invite:
             self._invite_friend(conv[6:])
@@ -2196,7 +2250,104 @@ class MainWindow(QMainWindow):
         elif chosen is theme:
             self.apply_theme(next_theme(self.theme))
 
+    def _rename_group(self, key: str) -> None:
+        from PySide6.QtWidgets import QInputDialog
+
+        name = key[6:]
+        if self.snapshot_data.get("group_owners", {}).get(name) != self.username:
+            self.show_toast("只有群主可以修改群名称", error=True)
+            return
+        old = self.conv_title(key)
+        dialog = QInputDialog(self)
+        dialog.setWindowTitle("修改群名称")
+        dialog.setLabelText("新群名称（最多 32 个字符）")
+        dialog.setTextValue(old)
+        dialog.setOkButtonText("保存")
+        dialog.setCancelButtonText("取消")
+        dialog.setMinimumWidth(360)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        title = dialog.textValue().strip()
+        dialog.deleteLater()
+        if not accepted or title == old:
+            return
+        try:
+            validate_group_name(title)
+        except ProtocolError as exc:
+            self.show_toast(str(exc), error=True)
+            return
+        self.worker.submit("rename_group", group=name, title=title)
+
+    def _confirm_chat_action(self, key: str, action: str) -> None:
+        from PySide6.QtWidgets import QMessageBox
+
+        if action != "delete_chat" and action != exit_action(self.snapshot_data, key):
+            self.show_toast("群成员已变化，请重新打开菜单")
+            return
+        title = CHAT_ACTIONS[action]
+        details = {
+            "delete_chat": "将删除本机的聊天记录和草稿，无法恢复。保留好友、群成员关系和附件文件。"
+                           "不会撤回已发送或排队中的消息，也不影响其他人的记录。",
+            "leave_group": "退出后将无法收发群消息，重新加入需要审批。本机旧记录保留为只读。",
+            "dissolve_group": "所有成员都将停止收发群消息，待处理的邀请和申请会失效。"
+                              "此操作无法撤销，群名不能复用。各成员仍可查看本机旧记录。",
+        }
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle(title)
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        name = self.conv_title(key)
+        prompts = {"delete_chat": f"删除「{name}」的本机聊天记录？",
+                   "leave_group": f"退出群聊「{name}」？", "dissolve_group": f"解散群聊「{name}」？"}
+        dialog.setText(prompts[action])
+        dialog.setInformativeText(details[action])
+        confirm = dialog.addButton(title, QMessageBox.ButtonRole.DestructiveRole)
+        cancel = dialog.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        dialog.setDefaultButton(cancel)
+        dialog.setEscapeButton(cancel)
+        dialog.exec()
+        accepted = dialog.clickedButton() is confirm
+        dialog.deleteLater()
+        if accepted:
+            if action == "delete_chat":
+                self.worker.submit(action, conv=key)
+            else:
+                self.worker.submit(action, group=key[6:])
+
+    def _forget_chat(self, key: str) -> None:
+        self._drafts.pop(key, None)
+        self._hidden = {v for v in self._hidden if not v.startswith(key + "\n")}
+        self._pins.discard(key)
+        self._mutes.discard(key)
+        self.unread.pop(key, None)
+        self._history_hits = [hit for hit in self._history_hits if hit.get("conv") != key]
+        if self._search_mode:
+            self.search.clear()
+        if self.current_conv == key:
+            if self._voice_active:
+                self._cancel_voice()
+            self._stop_voice_playback()
+            self.current_conv = None
+            self._arm_text_send = False
+            self._clear_staged()
+            self.composer.clear()
+            self.reply_bar.clear_reply()
+            self.emoji_panel.hide()
+            self.bubbles.clear()
+            self.messages.set_messages([])
+            self.messages.hide()
+            self.empty_state.show()
+            self._pending_new = 0
+            self.new_button.set_count(0)
+            self._pane = "list"
+            self.update_header()
+            self._apply_responsive()
+
     def _conv_menu(self, key: str, action: str) -> None:
+        if action == "rename_group":
+            self._rename_group(key)
+            return
+        if action in CHAT_ACTIONS:
+            self._confirm_chat_action(key, action)
+            return
         target = self._pins if action == "pin" else self._mutes
         if key in target:
             target.remove(key)
@@ -2229,6 +2380,8 @@ class MainWindow(QMainWindow):
         self.messages.smooth_scroll_to_bottom(not self._reduce_motion)
 
     def _retry(self, local_id: str) -> None:
+        if self._archive_status():
+            return
         bubble = self.bubbles.get(local_id)
         if bubble is None or not self.current_conv:
             return
@@ -2274,6 +2427,8 @@ class MainWindow(QMainWindow):
         self.show_toast("已复制")
 
     def _reply_to(self, item: ChatItem) -> None:
+        if self._archive_status():
+            return
         quote = item.body or str((item.attachment or {}).get("name") or "")
         if not quote:
             return

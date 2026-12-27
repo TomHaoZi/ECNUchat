@@ -71,16 +71,18 @@ def build_directory(
     people: list[dict],
     groups: list[str],
     query: str = "",
+    titles: dict[str, str] | None = None,
 ) -> list[DirectoryEntry]:
     """群聊放在最上面，其余联系人按首字母分节。query 命中名字中的任意一段即可。"""
     needle = query.strip().lower()
     rows: list[DirectoryEntry] = []
-    matched_groups = [name for name in groups if not needle or needle in name.lower()]
+    titles = titles or {}
+    matched_groups = [name for name in groups if needle in name.lower() or needle in titles.get(name, "").lower()]
     if matched_groups:
         rows.append(DirectoryEntry("header", "section:群聊", "群聊", letter="群聊"))
-        for name in sorted(matched_groups, key=str.lower):
+        for name in sorted(matched_groups, key=lambda key: titles.get(key, key).casefold()):
             rows.append(
-                DirectoryEntry("group", f"group:{name}", name, "群聊", letter="群聊")
+                DirectoryEntry("group", f"group:{name}", titles.get(name, name), "群聊", letter="群聊")
             )
     buckets: dict[str, list[dict]] = {}
     for person in people:

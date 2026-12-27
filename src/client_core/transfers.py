@@ -12,9 +12,12 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 from src.client_core.transport import RequestChannel
+from src.client_core.video_stream import VideoSource
 from src.attachments import (
     FileMeta,
-    FILE_PLAIN_CHUNK,
+    chunk_span,
+    expected_chunks,
+    media_kind,
     AttachmentError,
     atomic_output,
     attachment_root,
@@ -45,9 +48,10 @@ async def _file_io(func: Callable, *args):
         raise
 
 
-async def _run_indexed(count: int, apply: Callable[[int], Awaitable[None]]) -> None:
+async def _run_indexed(count: int, apply: Callable[[int], Awaitable[None]],
+                       video: VideoSource | None = None) -> None:
     """Take one index at a time. Drain active writes before closing their file."""
-    indices = iter(range(count))
+    indices = video.indices() if video is not None else iter(range(count))
     failed: list[Exception] = []
 
     async def worker() -> None:
@@ -60,7 +64,8 @@ async def _run_indexed(count: int, apply: Callable[[int], Awaitable[None]]) -> N
                 failed.append(exc)
                 return
 
-    await asyncio.gather(*(worker() for _ in range(min(CHUNK_WINDOW, count))))
+    window = 4 if video is not None else CHUNK_WINDOW
+    await asyncio.gather(*(worker() for _ in range(min(window, count))))
     if failed:
         raise failed[0]
 
@@ -72,6 +77,8 @@ class FileTransfers:
         self._channel = channel
         self.request = request
         self._progress = progress
+        self.stream_supported = False
+        self.receiving_videos: dict[str, VideoSource] = {}
 
     async def upload(self, record: dict[str, Any]) -> None:
         meta = meta_from_dict(record["meta"])
@@ -83,6 +90,7 @@ class FileTransfers:
                 "size": meta.size,
                 "chunks": meta.chunks,
                 "recipients": list(record["recipients"]),
+                **({"video_stream_v1": True} if meta.chunks != expected_chunks(meta.size) else {}),
             },
             "blob_begin_ok",
         )
@@ -168,7 +176,8 @@ class FileTransfers:
         await _run_indexed(meta.chunks, one)
 
     async def _download(self, meta: FileMeta, local_id: str,
-                        store_chunk: Callable[[int, bytes], int]) -> None:
+                        store_chunk: Callable[[int, bytes], int],
+                        video: VideoSource | None = None) -> None:
         blob_id = meta.file_id.hex()
         got = 0
 
@@ -187,10 +196,12 @@ class FileTransfers:
             if data is None:
                 raise ProtocolError("分片缺失")
             written = await _file_io(store_chunk, index, bytes(data))
+            if video is not None:
+                video.written(index)
             got += written
             self._progress(local_id, got, max(meta.size, 1))
 
-        await _run_indexed(meta.chunks, one)
+        await _run_indexed(meta.chunks, one, video)
 
     async def download_to_cache(self, meta: FileMeta, local_id: str) -> None:
         """Stage ciphertext only. Publish the folder after authenticating the ordered data."""
@@ -206,11 +217,23 @@ class FileTransfers:
                 (stage / str(index)).write_bytes(ciphertext)
                 return plaintext_len(meta.size, meta.chunks, index)
 
-            await self._download(meta, local_id, store_chunk)
-            await _file_io(verify_chunks, meta, cached_chunks(meta, stage))
-            if target.exists():
-                shutil.rmtree(target)
-            stage.replace(target)
+            video = VideoSource(meta, stage, incoming=True) if media_kind(meta.mime) == "video" else None
+            if video is not None:
+                self.receiving_videos[target.name] = video
+            try:
+                await self._download(meta, local_id, store_chunk, video)
+                await _file_io(verify_chunks, meta, cached_chunks(meta, stage))
+                if target.exists():
+                    shutil.rmtree(target)
+                if video is None:
+                    stage.replace(target)
+                else:
+                    video.publish(target)
+            finally:
+                if video is not None:
+                    self.receiving_videos.pop(target.name, None)
+                    if not video.complete:
+                        video.abort()
 
     async def download_file(self, meta: FileMeta, dest: Path, local_id: str) -> None:
         with atomic_output(dest) as handle:
@@ -219,7 +242,7 @@ class FileTransfers:
 
             def write_piece(index: int, ciphertext: bytes) -> int:
                 piece = decrypt_chunk(meta, index, ciphertext)
-                write_at(out, piece, index * FILE_PLAIN_CHUNK)
+                write_at(out, piece, index * chunk_span(meta.size, meta.chunks))
                 return len(piece)
 
             await self._download(meta, local_id, write_piece)

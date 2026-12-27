@@ -24,6 +24,13 @@ def initialize(conn: sqlite3.Connection) -> None:
             peer TEXT PRIMARY KEY,
             blob BLOB NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS group_titles (
+            group_name TEXT PRIMARY KEY,
+            record BLOB NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS deleted_conversations (
+            conv TEXT PRIMARY KEY
+        );
         CREATE TABLE IF NOT EXISTS history (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             conv TEXT NOT NULL,

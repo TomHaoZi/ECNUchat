@@ -19,22 +19,40 @@ class AttachmentError(Exception):
         self.message = message
 
 
-def expected_chunks(size: int) -> int:
+def _video_span(size: int) -> int:
+    # A fixed, bounded family of layouts. Never accept an arbitrary peer-supplied stride.
+    if size <= 512 * 1024:
+        return 64 * 1024
+    return 256 * 1024 if size <= 1024**3 else 2 * 1024**2
+
+
+def expected_chunks(size: int, *, streaming: bool = False) -> int:
     if isinstance(size, bool) or not isinstance(size, int):
         raise AttachmentError("文件大小无效")
     if size < 0 or size > MAX_FILE_BYTES:
         raise AttachmentError(f"文件超过 {FILE_LIMIT_LABEL}")
     if size == 0:
         return 1
-    return (size + FILE_PLAIN_CHUNK - 1) // FILE_PLAIN_CHUNK
+    span = _video_span(size) if streaming else FILE_PLAIN_CHUNK
+    return (size + span - 1) // span
+
+
+def chunk_span(size: int, chunks: int) -> int:
+    """Recover the stride from authenticated metadata, including pre-upgrade files."""
+    if isinstance(chunks, bool) or not isinstance(chunks, int):
+        raise AttachmentError("分片数量不对")
+    if chunks == expected_chunks(size):
+        return FILE_PLAIN_CHUNK
+    if chunks == expected_chunks(size, streaming=True):
+        return _video_span(size)
+    raise AttachmentError("分片数量不对")
 
 
 def plaintext_len(size: int, chunks: int, index: int) -> int:
     if index < 0 or index >= chunks:
         raise AttachmentError("分片序号无效")
-    if index < chunks - 1:
-        return FILE_PLAIN_CHUNK
-    return size - FILE_PLAIN_CHUNK * (chunks - 1)
+    span = chunk_span(size, chunks)
+    return span if index < chunks - 1 else size - span * (chunks - 1)
 
 
 def cipher_len(size: int, chunks: int, index: int) -> int:

@@ -130,7 +130,7 @@ class PeoplePanel(QWidget):
     def show_results(self, snapshot: dict, query: str, users: list, groups: list) -> None:
         def matching(key: str, field: str) -> list:
             return [item for item in snapshot.get(key) or ()
-                    if not query or any(query in str(item.get(k) or "").lower() for k in ("group", field))]
+                    if not query or any(query in str(item.get(k) or "").lower() for k in ("group", "display_name", field))]
 
         rows = {key: snapshot.get(key) or [] for key in ("incoming", "outgoing", "blocked", "rejected")}
         rows.update(
@@ -213,7 +213,7 @@ class PeoplePanel(QWidget):
     def _group_invite_card(self, item: dict) -> QWidget:
         group, token = str(item["group"]), str(item.get("invite_id") or "")
         return _card(
-            group, invite_note(item),
+            item.get("display_name") or group, invite_note(item),
             _button("同意", "agree", self.groupAcceptClicked, group, invite_id=token),
             _button("拒绝", "decline", self.groupRejectClicked, group, kind="quiet", invite_id=token),
         )
@@ -222,14 +222,14 @@ class PeoplePanel(QWidget):
         group, user = str(item["group"]), str(item["username"])
         token = str(item.get("invite_id") or "")
         return _card(
-            group, request_note(item),
+            item.get("display_name") or group, request_note(item),
             _button("确认" if item.get("confirm") else "同意", "allow",
                     self.groupApproveClicked, group, user, invite_id=token),
             _button("拒绝", "deny", self.groupDenyClicked, group, user, kind="quiet", invite_id=token),
         )
 
     def _group_joining_card(self, item: dict) -> QWidget:
-        return _card(str(item["group"]), waiting_note(item))
+        return _card(str(item.get("display_name") or item["group"]), waiting_note(item))
 
     def _group_outgoing_card(self, item: dict) -> QWidget:
         target = item["username"]
@@ -239,7 +239,7 @@ class PeoplePanel(QWidget):
             note = "等待对方同意"
         else:
             note = "双方已同意，等待群主同步名单"
-        return _card(str(item["group"]), f"邀请 {target} · {note}")
+        return _card(str(item.get("display_name") or item["group"]), f"邀请 {target} · {note}")
 
     def _group_result_card(self, item: dict) -> QWidget:
         name = str(item.get("name") or "")
@@ -257,7 +257,7 @@ class PeoplePanel(QWidget):
             "discover": ("申请加入", "ask", self.groupJoinClicked),
         }
         buttons = [_button(*actions[relation], name)] if relation in actions else []
-        return _card(name, notes.get(relation, "群聊"), *buttons)
+        return _card(item.get("display_name") or name, notes.get(relation, "群聊"), *buttons)
 
     def _incoming_card(self, item: dict) -> QWidget:
         user = str(item["username"])

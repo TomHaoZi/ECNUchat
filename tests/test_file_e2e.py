@@ -209,15 +209,48 @@ async def _retry_does_not_ratchet_twice(alice, bob) -> None:
     assert Path(item.attachment["path"]).read_bytes() == b"retry-me"
 
 
+def _assert_video_reads(user, file_id: str, plain: bytes) -> None:
+    opened = user.open_video_stream(file_id)
+    try:
+        assert opened.size == len(plain)
+        assert opened.read_at(len(plain) - 5, 5) == plain[-5:]
+        offset = 0
+        while offset < len(plain):
+            block = opened.read_at(offset, len(plain) - offset)
+            assert block and block == plain[offset:offset + len(block)]
+            offset += len(block)
+    finally:
+        opened.close()
+
+
 async def _video_cache(alice, bob, tmp_path: Path):
-    plain = b"VIDEO" + MARKER + b"\x00" * 80
-    await alice.send_file(
-        data=plain,
-        filename="clip.mp4",
-        mime="video/mp4",
-        peer="bob",
-        local_id="clip-job",
-    )
+    plain = (b"VIDEO" + MARKER).ljust(4_353_152, b"\x00")
+    release = asyncio.Event()
+    request = bob.transfers.request
+
+    async def hold_middle(packet, *args, **kwargs):
+        if packet.get("type") == "blob_fetch" and packet["idx"] == 2:
+            await release.wait()
+        return await request(packet, *args, **kwargs)
+
+    bob.transfers.request = hold_middle
+    try:
+        await alice.send_file(
+            data=plain, filename="clip.mp4", mime="video/mp4", peer="bob", local_id="clip-job",
+        )
+        assert alice.store.load_file_job("clip-job")["meta"]["chunks"] == 17
+        progress = await wait_pred(bob, lambda i: i.kind == "file_progress"
+                                   and i.attachment and i.attachment.get("name") == "clip.mp4")
+        stream = bob.open_video_stream(progress.attachment["file_id"])
+        try:
+            assert await asyncio.wait_for(asyncio.to_thread(stream.read_at, 0, 40), 5) == plain[:40]
+            tail = await asyncio.wait_for(asyncio.to_thread(stream.read_at, len(plain) - 80, 80), 5)
+            assert tail == plain[-80:] and not stream.complete
+        finally:
+            stream.close()
+    finally:
+        release.set()
+        bob.transfers.request = request
     item = await wait_pred(
         bob,
         lambda incoming: incoming.kind == "file"
@@ -235,8 +268,8 @@ async def _video_cache(alice, bob, tmp_path: Path):
     assert MARKER not in stored
     plain_copy = attachment_root(bob.store.path) / "files" / file_id
     assert not plain_copy.exists()
-    opened = Path(await bob.materialize_video(file_id))
-    assert opened.read_bytes() == plain
+    assert not list((attachment_root(bob.store.path) / "play").glob("*.mp4"))
+    _assert_video_reads(bob, file_id, plain)
     packed = tmp_path / "clip.evideo"
     await bob.export_video(file_id, str(packed))
     raw = packed.read_bytes()
@@ -263,8 +296,7 @@ async def _video_cache(alice, bob, tmp_path: Path):
     db = bob.store.path
     await bob.close()
     reopened = ChatEngine.open("bob", "password123", str(db))
-    again = Path(await reopened.materialize_video(file_id))
-    assert again.read_bytes() == plain
+    _assert_video_reads(reopened, file_id, plain)
     return reopened
 
 

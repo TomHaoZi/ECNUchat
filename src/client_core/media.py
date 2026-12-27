@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import shutil
-import uuid
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +29,7 @@ from src.attachments import (
     seal_path,
 )
 from src.client_core.store import ClientStore
+from src.client_core.video_stream import VideoSource
 from src.shared.wire import ProtocolError
 from src.voice import read_voice
 
@@ -54,6 +54,7 @@ class MediaLibrary:
         filename: str | None,
         mime: str | None,
         voice: dict | None = None,
+        streaming: bool = False,
     ) -> dict[str, Any]:
         if data is None:
             if not path:
@@ -75,7 +76,7 @@ class MediaLibrary:
         media = media_kind(chosen_mime) in {"image", "video"} or voice_meta is not None
         try:
             if media:
-                meta = seal_path(source, root / "cipher", filename, chosen_mime)
+                meta = seal_path(source, root / "cipher", filename, chosen_mime, streaming=streaming)
                 rel = f"cipher/{meta.file_id.hex()}"
             else:
                 meta = new_file_meta(size, filename, mime)
@@ -127,11 +128,11 @@ class MediaLibrary:
         legacy = root / "cache" / meta.file_id.hex()
         return legacy if not cipher.is_dir() and legacy.is_dir() else cipher
 
-    async def materialize_video(self, file_id: str) -> str:
+    def video_source(self, file_id: str) -> VideoSource:
         meta = self._media_meta(file_id)
-        dest = attachment_root(self.store.path) / "play" / f"{meta.file_id.hex()}-{uuid.uuid4().hex}.mp4"
-        await asyncio.to_thread(materialize_plain, meta, self._media_folder(meta), dest)
-        return str(dest)
+        if media_kind(meta.mime) != "video":
+            raise ProtocolError("附件不是视频")
+        return VideoSource(meta, self._media_folder(meta))
 
     async def export_video(self, file_id: str, dest: str) -> None:
         meta = self._media_meta(file_id)

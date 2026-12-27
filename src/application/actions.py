@@ -108,6 +108,18 @@ async def perform(engine: ChatEngine, action: str, data: dict[str, Any]) -> Resu
             query = str(data.get("query") or "")
             search = engine.search_users if action == "search_users" else engine.search_groups
             return Result({**await search(query), "query": query})
+        case "rename_group":
+            await engine.rename_group(str(data["group"]), str(data["title"]))
+            return Result("群名已修改", refresh=True)
+        case "delete_chat":
+            conv = str(data["conv"])
+            engine.delete_chat(conv)
+            return Result({"conv": conv, "note": "已删除本机聊天记录"}, refresh=True)
+        case "leave_group" | "dissolve_group":
+            name = str(data["group"])
+            dissolve = action == "dissolve_group"
+            await engine.exit_group(name, dissolve=dissolve)
+            return Result("已解散群聊" if dissolve else "已退出群聊", refresh=True)
         case "create_group":
             name = str(data["name"])
             await engine.create_group(name, list(data.get("members", [])))
@@ -168,10 +180,10 @@ async def perform(engine: ChatEngine, action: str, data: dict[str, Any]) -> Resu
                 return Result({"title": str(data.get("title") or "图片"), "data": raw})
             pcm, rate = wav_to_pcm(raw)
             return Result({"pcm": pcm, "rate": rate, "id": file_id, "token": str(data.get("token") or "")})
-        case "materialize_video":
+        case "open_video_stream":
             file_id = str(data.get("file_id") or "")
-            path = await engine.materialize_video(file_id)
-            return Result({"path": path, "file_id": file_id, "title": str(data.get("title") or "视频")})
+            return Result({"stream": engine.open_video_stream(file_id), "file_id": file_id,
+                           "title": str(data.get("title") or "视频")})
         case "export_video":
             await engine.export_video(str(data.get("file_id") or ""), str(data.get("dest") or ""))
             return Result("加密副本已保存")

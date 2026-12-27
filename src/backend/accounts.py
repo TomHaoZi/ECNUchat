@@ -168,8 +168,11 @@ class AccountService:
             device=device,
             extra_code=msg.get("extra_code", ""),
         )
-        await self._bind(ws, username)
-        await ws.send(dumps({"type": "register_ok", "username": username}))
+        await self._bind(ws, username, msg.get("video_stream_v1") is True)
+        reply = {"type": "register_ok", "username": username}
+        if msg.get("video_stream_v1") is True:
+            reply["video_stream_v1"] = True
+        await ws.send(dumps(reply))
         log.info(
             "register user=%s opk_count=%s pq_opk_count=%s",
             username,
@@ -209,13 +212,20 @@ class AccountService:
             device = verify_proof(msg, pending[1], user[0])
             if not self.store.has_device(name, device):
                 raise ProtocolError("此账号已绑定另一台设备")
-        await self._bind(ws, name)
-        await ws.send(dumps({"type": "login_ok", "username": name}))
+        await self._bind(ws, name, msg.get("video_stream_v1") is True)
+        reply = {"type": "login_ok", "username": name}
+        if msg.get("video_stream_v1") is True:
+            reply["video_stream_v1"] = True
+        if msg.get("group_epochs_v1") is True:
+            reply["group_epochs"] = self.store.group_epochs(name)
+            reply["title_versions"] = self.store.group_title_versions(name)
+        await ws.send(dumps(reply))
         log.info("login user=%s", name)
         await self._push_offline(ws, name)
         return name
 
-    async def _bind(self, ws: Any, username: str) -> None:
+    async def _bind(self, ws: Any, username: str, video_stream: bool = False) -> None:
+        self.store.set_video_stream_support(username, video_stream)
         old = self.online.get(username)
         self.online[username] = ws
         if old is not None and old is not ws:

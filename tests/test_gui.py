@@ -626,7 +626,7 @@ def test_encrypted_video_requests_cache_playback() -> None:
     item = next(row for row in window.messages.items() if row.attachment)
     window._open_attachment(item)
     action, payload = worker.commands[-1]
-    assert action == "materialize_video"
+    assert action == "open_video_stream"
     assert payload["file_id"] == file_id
     assert window.viewer.opening_video is True
     window.on_action_result(action, False, "没有这支视频的加密缓存")
@@ -639,6 +639,15 @@ def test_encrypted_video_requests_cache_playback() -> None:
     )
     window._download_attachment(sending)
     assert not any(command == "export_video" for command, _item in worker.commands)
+    window.on_incoming({"kind": "file_progress", "sender": "bob", "local_id": "in:" + file_id,
+                        "attachment": sending.attachment, "conv": "dm:bob"})
+    window.open_conversation("group:三人组")
+    window.open_conversation("dm:bob")
+    window.show_history("dm:bob", [])
+    receiving = window.bubbles["in:" + file_id].item
+    assert receiving.can_stream_video
+    window._open_attachment(receiving)
+    assert worker.commands[-1][0] == "open_video_stream"
     window.hide()
     qt.processEvents()
 

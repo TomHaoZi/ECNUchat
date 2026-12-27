@@ -29,6 +29,7 @@ from src.attachments import (
     attachment_root,
     clear_playback_files,
     display_text,
+    guess_mime,
     media_kind,
     meta_from_dict,
     meta_to_dict,
@@ -56,7 +57,9 @@ from src.groups import (
     GroupState,
     GroupStateError,
     build_add_state,
+    build_exit_state,
     build_genesis_state,
+    sign_group_title,
 )
 from src.prekeys import (
     MLKEM768_PUB_LEN,
@@ -144,7 +147,7 @@ class ChatEngine:
     transfers: FileTransfers = field(init=False)
 
     def __post_init__(self, password: str) -> None:
-        self.group_history = GroupHistory(self.store, self.groups, self.group_chain)
+        self.group_history = GroupHistory(self.store, self.groups, self.group_chain, self.username)
         self._approvals = GroupApprovals(self.store, self.username)
         self.calls = CallController(self)
         self.feed = MomentFeed(self.username, self.moments, self.request, self.friend_names, self.inbox.put_nowait)
@@ -222,10 +225,8 @@ class ChatEngine:
                 self.identity.pq_pub,
             )
         await self._retry_outboxes()
-        try:
-            await self._retry_incoming_files()
-        except Exception:
-            self.last_error = "文件下载将在下次连接重试"
+        # The desktop must be able to open a resumed video before it finishes.
+        self._tasks.append(asyncio.create_task(self._resume_files()))
         try:
             await self._retry_pending_prekeys()
             await self._ensure_local_prekey_pools()
@@ -253,6 +254,18 @@ class ChatEngine:
     async def _flush_outbox(self, peer: str) -> None:
         pending_payload = self.store.load_outbox(peer)
         if pending_payload is not None:
+            group = pending_payload.get("group")
+            digest = pending_payload.pop("_local_group_state", None)
+            if group and (peer not in self.groups.get(group, ()) or
+                          (digest and not self.group_history.includes(group, digest, peer))):
+                # Skip revoked delivery. An unconfirmed initial handshake is reused
+                # until the next permitted send replaces this outbox atomically.
+                if pending_payload.get("x3dh"):
+                    _, initial = decode_ratchet_payload(pending_payload)
+                    self.pending_x3dh[peer] = initial
+                else:
+                    self.store.delete_outbox(peer)
+                return
             await self._transmit_outbox(peer, pending_payload)
 
     def _stage_envelope(
@@ -266,6 +279,9 @@ class ChatEngine:
         """发送链与可原样重发的信封一起落盘，成功后才更新内存。"""
         if (state.local_user, state.remote_user) != (self.username, peer):
             raise ProtocolError("发送会话与收发双方不一致")
+        group = inner.get("group")
+        if group and not self.group_history.includes(group, inner.get("gstate") or "", peer):
+            raise ProtocolError("群成员已变化，请重新发送")
         candidate = RatchetState.from_record(state.to_record())
         plaintext = json.dumps(inner, ensure_ascii=False, separators=(",", ":")).encode()
         msg, message_key = encrypt(candidate, plaintext)
@@ -277,7 +293,9 @@ class ChatEngine:
             "type": "envelope", "from": self.username, "to": peer,
             "payload": payload, "request_id": "0" * 32,
         }))
-        self.store.save_session_with_outbox(peer, candidate, payload, file_job=file_job)
+        # The membership digest stays in the encrypted local outbox, never on the wire.
+        stored = {**payload, "_local_group_state": inner["gstate"]} if group else payload
+        self.store.save_session_with_outbox(peer, candidate, stored, file_job=file_job)
         self.sessions[peer] = candidate
         return payload
 
@@ -357,6 +375,7 @@ class ChatEngine:
     async def _register(self, device: Ed25519PrivateKey | None = None, extra_code: str = "") -> None:
         packet = {
             "type": "register",
+            "video_stream_v1": True,
             "username": self.username,
             "ik_sign_pub": b64e(self.identity.ik_sign_pub),
             "ik_dh_pub": b64e(self.identity.ik_dh_pub),
@@ -376,16 +395,33 @@ class ChatEngine:
             if extra_code:
                 packet["extra_code"] = extra_code
             packet = sign_proof(packet, b64d(challenge["nonce"]) or b"", device, self.identity.ik_sign_priv)
-        await self.request(packet, "register_ok")
+        reply = await self.request(packet, "register_ok")
+        self.transfers.stream_supported = reply.get("video_stream_v1") is True
 
     async def _login(self, device: Ed25519PrivateKey | None = None) -> None:
         chal = await self.request({"type": "login", "username": self.username}, "login_challenge")
         challenge = b64d(chal["challenge"]) or b""
         sig = sign_bytes(self.identity.ik_sign_priv, challenge)
         packet = {"type": "login", "username": self.username, "signature": b64e(sig)}
+        packet["video_stream_v1"] = True
+        packet["group_epochs_v1"] = True
         if device is not None:
             packet = sign_proof(packet, challenge, device, self.identity.ik_sign_priv)
-        await self.request(packet, "login_ok")
+        reply = await self.request(packet, "login_ok")
+        self.transfers.stream_supported = reply.get("video_stream_v1") is True
+        epochs = reply.get("group_epochs")
+        versions = reply.get("title_versions") or {}
+        if isinstance(epochs, dict):
+            # A missed push is recoverable. Hints never alter a roster without the signed chain.
+            for name in set(self.groups) | set(epochs):
+                chain = self.group_chain.get(name)
+                if (chain and chain[-1].epoch == epochs.get(name)
+                        and self.group_history.title_version(name) == versions.get(name, 0)):
+                    continue
+                try:
+                    await self.sync_group(name)
+                except Exception:
+                    self.last_error = "群成员变化将在下次连接同步"
 
     async def _reader(self) -> None:
         try:
@@ -412,6 +448,11 @@ class ChatEngine:
         typ = msg.get("type")
         if typ == "envelope":
             await self._on_envelope(msg)
+        elif typ == "group_title":
+            name = msg.get("group", "")
+            if name in self.groups:
+                await self._receive_title(name, msg.get("record"))
+                await self.inbox.put(Incoming("系统", "", name, "presence"))
         elif typ == "group_update":
             name = msg.get("group", "")
             if msg.get("state"):
@@ -456,6 +497,13 @@ class ChatEngine:
     async def sync_group(self, name: str) -> None:
         result = await self.request({"type": "group_sync", "group": name}, "group_states")
         await self.group_history.receive(name, result.get("states") or [], self.fetch_user, full=True)
+        if name in self.groups and result.get("title_record") is not None:
+            await self._receive_title(name, result["title_record"])
+
+    async def _receive_title(self, name: str, record: dict) -> None:
+        owner = self.group_chain[name][0].signer
+        public = self.identity.ik_sign_pub if owner == self.username else (await self.fetch_user(owner))[0]
+        self.group_history.apply_title(name, record, public)
 
     async def fetch_user(self, name: str) -> tuple[bytes, bytes, bytes | None]:
         if name in self.peer_keys:
@@ -632,6 +680,8 @@ class ChatEngine:
         """
         if group:
             state = self.group_history.latest(group)
+            if self.username not in state.members:
+                raise ProtocolError("你已退出或群聊已解散")
             members = list(state.members)
             others = [m for m in members if m != self.username]
             if not others:
@@ -813,6 +863,8 @@ class ChatEngine:
         thread_title: str | None = None
         if group:
             state = self.group_history.latest(group)
+            if self.username not in state.members:
+                raise ProtocolError("你已退出或群聊已解散")
             members = list(state.members)
             recipients = sorted(member for member in members if member != self.username)
             if not recipients:
@@ -834,8 +886,13 @@ class ChatEngine:
             target_group = None
         record = self.store.load_file_job(local_id)
         if record is None:
+            streaming = False
+            if self.transfers.stream_supported and media_kind(mime or guess_mime(filename or path or "")) == "video":
+                plan = await self.request({"type": "blob_plan", "recipients": recipients}, "blob_plan_ok")
+                streaming = plan.get("video_stream_v1") is True
             record = await asyncio.to_thread(
                 self.media.new_job,
+                streaming=streaming,
                 local_id=local_id,
                 conv=conv_key,
                 group=target_group,
@@ -855,6 +912,11 @@ class ChatEngine:
             recipients = list(record["recipients"])
             conv_key = str(record["conv"])
             target_group = record.get("group")
+        if target_group and any(
+            not self.group_history.includes(target_group, record.get("gstate") or "", dest)
+            for dest in recipients
+        ):
+            raise ProtocolError("群成员已变化，请重新选择文件")
         if record.get("media") or record.get("sealed"):
             blob = str(record["meta"]["id"])
             self.store.save_media_meta(blob, dict(record["meta"]))
@@ -893,8 +955,11 @@ class ChatEngine:
         options.pop("save_allowed", None)
         return self.media.new_job(**options)
 
-    async def materialize_video(self, file_id: str) -> str:
-        return await self.media.materialize_video(file_id)
+    def open_video_stream(self, file_id: str):
+        source = self.transfers.receiving_videos.get(file_id)
+        if source is None:
+            source = self.media.video_source(file_id)
+        return source.reader()
 
     async def export_video(self, file_id: str, dest: str) -> None:
         await self.media.export_video(file_id, dest)
@@ -1044,8 +1109,18 @@ class ChatEngine:
             self.store.add_history(conv, "系统", phrase)
         self.inbox.put_nowait(Incoming(sender, "", group, "error", phrase))
 
+    async def _resume_files(self) -> None:
+        try:
+            await self._retry_incoming_files()
+        except Exception:
+            self.last_error = "文件下载将在下次连接重试"
+
     async def _retry_incoming_files(self) -> None:
-        for _blob_id, record in self.store.list_incoming_files():
+        for _blob_id in self.store.incoming_file_ids():
+            # A different chat may have been deleted while the prior file was loading.
+            record = self.store.load_incoming_file(_blob_id)
+            if record is None:
+                continue
             try:
                 await self._accept_incoming(record)
             except AttachmentError:
@@ -1070,6 +1145,9 @@ class ChatEngine:
             raise
 
     async def _finish_incoming(self, record: dict[str, Any]) -> None:
+        if record.get("discarded"):
+            await self._confirm_file(record["meta"]["id"])
+            return
         meta = meta_from_dict(record["meta"])
         blob_id = meta.file_id.hex()
         if record.get("logged"):
@@ -1090,7 +1168,10 @@ class ChatEngine:
             self.inbox.put_nowait(Incoming(sender, text, group, kind, local_id=local_id,
                                           attachment=view, conv=conv))
 
-        notify("file_progress", str(record.get("caption") or ""), self.media.view(conv, body, pending=True))
+        pending_view = self.media.view(conv, body, pending=True)
+        if pending_view and pending_view.get("media") == "video":
+            pending_view["streamable"] = meta.chunks > 1
+        notify("file_progress", str(record.get("caption") or ""), pending_view)
         try:
             if media:
                 await self._download_to_cache(meta, local_id)
@@ -1632,6 +1713,46 @@ class ChatEngine:
         self.store.add_history(f"group:{name}", "系统", notice)
         result = await self.request({"type": "group_invite_sync"}, "group_invites")
         await self._apply_group_invites(result, sent=(name, invites))
+
+    def delete_chat(self, conv: str) -> None:
+        self.store.delete_chat(conv, active_downloads=self._incoming_done)
+
+    async def rename_group(self, name: str, title: str) -> None:
+        async with self._group_locks.setdefault(name, asyncio.Lock()):
+            chain = self.group_chain.get(name)
+            if name not in self.groups or not chain or chain[0].signer != self.username:
+                raise ProtocolError("只有群主可以修改群名")
+            await self.sync_group(name)
+            if name not in self.groups:
+                raise ProtocolError("群聊已解散")
+            version = self.group_history.title_version(name) + 1
+            record = sign_group_title(self.identity.ik_sign_priv, chain[0], title.strip(), version)
+            result = await self.request(
+                {"type": "group_rename", "group": name, "record": record}, "group_renamed"
+            )
+            if result.get("group") != name or result.get("record") != record:
+                raise ProtocolError("群名回执不一致，请重新同步")
+            await self._receive_title(name, record)
+
+    async def exit_group(self, name: str, *, dissolve: bool) -> None:
+        async with self._group_locks.setdefault(name, asyncio.Lock()):
+            previous = self.group_history.latest(name)
+            owner = self.group_chain[name][0].signer
+            try:
+                state = build_exit_state(
+                    self.identity.ik_sign_priv, previous, self.username, owner, dissolve=dissolve
+                )
+            except GroupStateError as exc:
+                raise ProtocolError(str(exc)) from exc
+            encoded = encode_group_state(state)
+            result = await self.request({
+                "type": "group_dissolve" if dissolve else "group_leave",
+                "group": name, "state": encoded,
+            }, "group_update")
+            if result.get("group") != name or result.get("state") != encoded:
+                raise ProtocolError("群状态回执不一致，请重新同步")
+            self.group_history.commit([state])
+        await self._refresh_group_invites_quietly()
 
     async def invite_group_member(self, name: str, member: str) -> str:
         await self._require_group_approval()

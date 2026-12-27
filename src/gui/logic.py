@@ -45,6 +45,14 @@ class ChatItem:
     attachment: dict | None = None
     progress: float = -1.0
 
+    @property
+    def can_stream_video(self) -> bool:
+        media = self.attachment or {}
+        return bool(
+            not self.mine and self.state == "sending" and self.local_id.startswith("in:")
+            and media.get("encrypted") and media.get("file_id") and media.get("media") == "video"
+        )
+
 
 def security_hint(text: str) -> str | None:
     for key, hint in SECURITY_RULES:
